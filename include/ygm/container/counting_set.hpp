@@ -11,6 +11,7 @@
 #include <ygm/container/detail/base_count.hpp>
 #include <ygm/container/detail/base_iteration.hpp>
 #include <ygm/container/detail/base_misc.hpp>
+#include <ygm/container/detail/base_serialize.hpp>
 #include <ygm/container/map.hpp>
 #include <ygm/detail/ygm_ptr.hpp>
 
@@ -34,7 +35,9 @@ class counting_set
                                std::tuple<Key, CountValue>>,
       public detail::base_iterators<counting_set<Key, CountValue>>,
       public detail::base_iteration_key_value<counting_set<Key, CountValue>,
-                                              std::tuple<Key, CountValue>> {
+                                              std::tuple<Key, CountValue>>,
+      public detail::base_serialize<counting_set<Key>,
+                                    std::tuple<Key, CountValue>> {
   friend struct detail::base_misc<counting_set<Key, CountValue>,
                                   std::tuple<Key, CountValue>>;
 
@@ -241,14 +244,28 @@ class counting_set
   void async_insert(const key_type &key) { cache_insert(key, 1); }
 
   /**
-   * @brief Asynchronously insert an item for counting. Increases items count by value. 
+   * @brief Asynchronously insert an item for counting. Increases items count by
+   * value.
    *
    * @param key Item to count
    * @param amount Amount to increase key's count by.
    * @details Inserts item into local cache before sending count to remote
    * location
    */
-  void async_insert(const key_type &key, mapped_type amount) { cache_insert(key, amount); }
+  void async_insert(const key_type &key, mapped_type amount) {
+    cache_insert(key, amount);
+  }
+
+  /**
+   * @brief Asynchronously insert an item for counting
+   *
+   * @param key Item to count
+   * @details Inserts item into local cache before sending count to remote
+   * location
+   */
+  void async_insert(const key_type &key, const mapped_type count) {
+    cache_insert(key, count);
+  }
 
   /**
    * @brief Execute a functor on every locally-held item and count
@@ -359,20 +376,6 @@ class counting_set
    */
   typename ygm::ygm_ptr<self_type> get_ygm_ptr() const { return pthis; }
 
-  /**
-   * @brief Serialize counting set contents to collection of files
-   *
-   * @param fname Filename prefix to create names for files used by each rank
-   */
-  void serialize(const std::string &fname) { m_map.serialize(fname); }
-
-  /**
-   * @brief Deserialize counting set contents from collection of files
-   *
-   * @param fname Filename prefix to create names for files used by each rank
-   */
-  void deserialize(const std::string &fname) { m_map.deserialize(fname); }
-
  private:
   /**
    * @brief Remove key from local cache and distributed map
@@ -393,9 +396,22 @@ class counting_set
   }
 
   /**
-   * @brief Insert key into local cache. If key already exists, increment count by amount argument
+   * @brief Insert key into local cache. If key already exists, increment count
+   * by amount argument in local cache. If other key exists in desired cache
+   * slot, flush cached value by sending to count to distributed
+   * `ygm::container::map`.
+   *
+   * @param key Key to increment count of
+   */
+  void cache_insert(const key_type &key) { cache_insert(key, 1); }
+
+  /**
+   * @brief Insert key into local cache. If key already exists, increment count
    * in local cache. If other key exists in desired cache slot, flush cached
    * value by sending to count to distributed `ygm::container::map`.
+   *
+   * @param key Key to increase count of
+   * @param count Number to add to current cached count for key
    */
   void cache_insert(const key_type &key, mapped_type amount) {
     if (amount > 0) {
