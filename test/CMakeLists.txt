@@ -98,6 +98,12 @@ if (Arrow_FOUND AND Parquet_FOUND)
     target_link_libraries(MPI_test_s3_parquet_reader PRIVATE ygm::ygm)
     link_arrow_parquet(MPI_test_s3_parquet_reader)
 
+    # Manual S3 line reader: also requires one or more object keys.
+    add_executable(MPI_test_s3_line_reader test_s3_line_reader.cpp)
+    target_compile_options(MPI_test_s3_line_reader PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(MPI_test_s3_line_reader PRIVATE ygm::ygm)
+    link_arrow_parquet(MPI_test_s3_line_reader)
+
     add_library(test_multi_compilation_unit_lib test_multi_compilation_unit_lib.cpp)
     target_link_libraries(test_multi_compilation_unit_lib PUBLIC ygm::ygm)
     link_arrow_parquet(test_multi_compilation_unit_lib)
