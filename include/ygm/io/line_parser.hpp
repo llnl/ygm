@@ -7,13 +7,16 @@
 
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iostream>
 #include <string>
 #include <vector>
 #include <ygm/container/detail/base_iteration.hpp>
+#include <ygm/io/find_files.hpp>
 
 namespace ygm::io {
 
-namespace fs = std::filesystem;
+namespace stdfs = std::filesystem;
 
 /**
  * @brief Distributed text file parsing.
@@ -25,7 +28,7 @@ class line_parser : public ygm::container::detail::base_iteration_value<
 
  private:
   // enum for tracking storage accessiblity
-  enum class accessibility_tag { distributed, local };
+  // enum class accessibility_tag { distributed, local };
 
  public:
   /**
@@ -33,23 +36,30 @@ class line_parser : public ygm::container::detail::base_iteration_value<
    *
    * @param comm Communicator to use for communication
    * @param stringpaths Vector of paths to files to read
-   * @param node_local_filesystem True if paths are to a node-local filesystem
    * @param recursive True if directory traversal should be recursive
+   * @param remove_duplicates True if duplicate paths should be removed
+   * @param extension Optional file extension filter
+   * @param good_file_checker Predicate to accept a file; defaults to checking
+   * whether it can be opened for reading
    */
-  line_parser(ygm::comm& comm, const std::vector<std::string>& stringpaths,
-              [[maybe_unused]] bool node_local_filesystem = false,
-              bool                  recursive             = false)
-      : m_comm(comm), m_skip_first_line(false) {
-    check_paths(stringpaths, recursive);
-    // if (node_local_filesystem) {
-    // YGM_ASSERT_RELEASE(false);
-    // check_paths(stringpaths, recursive);
-    //} else {
-    // if (m_comm.rank0()) {
-    // check_paths(stringpaths, recursive);
-    //}
-    //}
-  }
+  line_parser(
+      ygm::comm& comm, const std::vector<std::string>& stringpaths,
+      bool recursive = false, bool remove_duplicates = true,
+      const std::string&                             extension = "",
+      const std::function<bool(const stdfs::path&)>& good_file_checker =
+          [](const std::filesystem::path& p) {
+            std::ifstream ifs(p);
+            bool          good = ifs.good();
+            if (!good) {
+              std::cout << "WARNING: unable to open: " << p
+                        << std::endl;  /// @todo use comm.cout somehow
+            }
+            return good;
+          })
+      : m_comm(comm),
+        m_paths(find_files(comm, stringpaths, recursive, remove_duplicates,
+                           extension, good_file_checker)),
+        m_skip_first_line(false) {}
 
   class iterator {
    public:
@@ -94,7 +104,8 @@ class line_parser : public ygm::container::detail::base_iteration_value<
     friend class line_parser;
 
     struct impl {
-      const std::vector<std::tuple<fs::path, size_t, size_t>>* files{nullptr};
+      const std::vector<std::tuple<stdfs::path, size_t, size_t>>* files{
+          nullptr};
       size_t        file_index{static_cast<size_t>(-1)};
       std::ifstream ifs;
       size_t        bytes_end{0};
@@ -212,108 +223,10 @@ class line_parser : public ygm::container::detail::base_iteration_value<
   iterator end() const { return iterator(); }
 
  private:
-  /**
-   * @brief Check readability of paths and iterates through directories
-   *
-   * @param stringpaths Vector of paths to check
-   * @param recursive True if directory traversal should be recursive
-   */
-  void check_paths(const std::vector<std::string>& stringpaths,
-                   bool                            recursive) {
-    for (const std::string& strp : stringpaths) {
-      if (strp.starts_with("local://")) {
-        if (m_comm.layout().local_id() == 0) {
-          fs::path p(strp.substr(8));  // Remove prefix
-          if (fs::exists(p)) {
-            if (fs::is_regular_file(p)) {
-              if (is_file_good(p)) {
-                m_paths.push_back(std::make_pair(p, accessibility_tag::local));
-              }
-            } else if (fs::is_directory(p)) {
-              if (recursive) {
-                //
-                // If a directory & user requested recursive
-                const std::filesystem::recursive_directory_iterator end;
-                for (std::filesystem::recursive_directory_iterator itr{p};
-                     itr != end; itr++) {
-                  if (fs::is_regular_file(itr->path())) {
-                    if (is_file_good(itr->path())) {
-                      m_paths.push_back(std::make_pair(
-                          itr->path(), accessibility_tag::local));
-                    }
-                  }
-                }
-              } else {
-                //
-                // If a directory & user did not request recursive
-                const std::filesystem::directory_iterator end;
-                for (std::filesystem::directory_iterator itr{p}; itr != end;
-                     itr++) {
-                  if (fs::is_regular_file(itr->path())) {
-                    if (is_file_good(itr->path())) {
-                      m_paths.push_back(std::make_pair(
-                          itr->path(), accessibility_tag::local));
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      } else {
-        // Assign distributed files to rank 0 for splitting
-        if (m_comm.rank0()) {
-          fs::path p(strp);
-          if (fs::exists(p)) {
-            if (fs::is_regular_file(p)) {
-              if (is_file_good(p)) {
-                m_paths.push_back(
-                    std::make_pair(p, accessibility_tag::distributed));
-              }
-            } else if (fs::is_directory(p)) {
-              if (recursive) {
-                //
-                // If a directory & user requested recursive
-                const std::filesystem::recursive_directory_iterator end;
-                for (std::filesystem::recursive_directory_iterator itr{p};
-                     itr != end; itr++) {
-                  if (fs::is_regular_file(itr->path())) {
-                    if (is_file_good(itr->path())) {
-                      m_paths.push_back(std::make_pair(
-                          itr->path(), accessibility_tag::distributed));
-                    }
-                  }
-                }
-              } else {
-                //
-                // If a directory & user did not request recursive
-                const std::filesystem::directory_iterator end;
-                for (std::filesystem::directory_iterator itr{p}; itr != end;
-                     itr++) {
-                  if (fs::is_regular_file(itr->path())) {
-                    if (is_file_good(itr->path())) {
-                      m_paths.push_back(std::make_pair(
-                          itr->path(), accessibility_tag::distributed));
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    //
-    // Remove duplicate paths
-    std::sort(m_paths.begin(), m_paths.end());
-    m_paths.erase(std::unique(m_paths.begin(), m_paths.end()), m_paths.end());
-  }
-
   void partition_files() const {
     m_local_files.clear();
 
-    ygm::ygm_ptr<std::vector<std::tuple<fs::path, size_t, size_t>>>
+    ygm::ygm_ptr<std::vector<std::tuple<stdfs::path, size_t, size_t>>>
         p_my_file_paths = m_comm.make_ygm_ptr(m_local_files);
 
     //
@@ -322,11 +235,11 @@ class line_parser : public ygm::container::detail::base_iteration_value<
     // Starts with distributed files from rank 0
     m_comm.barrier();
     if (m_comm.rank0()) {
-      std::vector<std::tuple<fs::path, size_t, size_t>> remaining_files;
-      size_t                                            total_size{0};
+      std::vector<std::tuple<stdfs::path, size_t, size_t>> remaining_files;
+      size_t                                               total_size{0};
       for (size_t i = 0; i < m_paths.size(); ++i) {
         if (m_paths[i].second == accessibility_tag::distributed) {
-          size_t fsize = fs::file_size(m_paths[i].first);
+          size_t fsize = stdfs::file_size(m_paths[i].first);
           total_size += fsize;
           remaining_files.push_back(
               std::make_tuple(m_paths[i].first, size_t(0), fsize));
@@ -346,12 +259,12 @@ class line_parser : public ygm::container::detail::base_iteration_value<
               m_comm.async(
                   rank,
                   [](ygm::ygm_ptr<
-                         std::vector<std::tuple<fs::path, size_t, size_t>>>
+                         std::vector<std::tuple<stdfs::path, size_t, size_t>>>
                                         p_local_file_paths,
                      const std::string& fname, size_t bytes_begin,
                      size_t bytes_end) {
                     p_local_file_paths->push_back(
-                        {fs::path(fname), bytes_begin, bytes_end});
+                        {stdfs::path(fname), bytes_begin, bytes_end});
                   },
                   p_my_file_paths,
                   (std::string)std::get<0>(remaining_files.back()),
@@ -362,12 +275,12 @@ class line_parser : public ygm::container::detail::base_iteration_value<
               m_comm.async(
                   rank,
                   [](ygm::ygm_ptr<
-                         std::vector<std::tuple<fs::path, size_t, size_t>>>
+                         std::vector<std::tuple<stdfs::path, size_t, size_t>>>
                                         p_local_file_paths,
                      const std::string& fname, size_t bytes_begin,
                      size_t bytes_end) {
                     p_local_file_paths->push_back(
-                        {fs::path(fname), bytes_begin, bytes_end});
+                        {stdfs::path(fname), bytes_begin, bytes_end});
                   },
                   p_my_file_paths,
                   (std::string)std::get<0>(remaining_files.back()),
@@ -382,11 +295,11 @@ class line_parser : public ygm::container::detail::base_iteration_value<
 
     // First rank on every node checks its local files
     if (m_comm.layout().local_id() == 0) {
-      std::vector<std::tuple<fs::path, size_t, size_t>> remaining_files;
-      size_t                                            total_size{0};
+      std::vector<std::tuple<stdfs::path, size_t, size_t>> remaining_files;
+      size_t                                               total_size{0};
       for (size_t i = 0; i < m_paths.size(); ++i) {
         if (m_paths[i].second == accessibility_tag::local) {
-          size_t fsize = fs::file_size(m_paths[i].first);
+          size_t fsize = stdfs::file_size(m_paths[i].first);
           total_size += fsize;
           remaining_files.push_back(
               std::make_tuple(m_paths[i].first, size_t(0), fsize));
@@ -407,12 +320,12 @@ class line_parser : public ygm::container::detail::base_iteration_value<
               m_comm.async(
                   rank,
                   [](ygm::ygm_ptr<
-                         std::vector<std::tuple<fs::path, size_t, size_t>>>
+                         std::vector<std::tuple<stdfs::path, size_t, size_t>>>
                                         p_local_file_paths,
                      const std::string& fname, size_t bytes_begin,
                      size_t bytes_end) {
                     p_local_file_paths->push_back(
-                        {fs::path(fname), bytes_begin, bytes_end});
+                        {stdfs::path(fname), bytes_begin, bytes_end});
                   },
                   p_my_file_paths,
                   (std::string)std::get<0>(remaining_files.back()),
@@ -423,12 +336,12 @@ class line_parser : public ygm::container::detail::base_iteration_value<
               m_comm.async(
                   rank,
                   [](ygm::ygm_ptr<
-                         std::vector<std::tuple<fs::path, size_t, size_t>>>
+                         std::vector<std::tuple<stdfs::path, size_t, size_t>>>
                                         p_local_file_paths,
                      const std::string& fname, size_t bytes_begin,
                      size_t bytes_end) {
                     p_local_file_paths->push_back(
-                        {fs::path(fname), bytes_begin, bytes_end});
+                        {stdfs::path(fname), bytes_begin, bytes_end});
                   },
                   p_my_file_paths,
                   (std::string)std::get<0>(remaining_files.back()),
@@ -443,26 +356,10 @@ class line_parser : public ygm::container::detail::base_iteration_value<
     m_comm.barrier();
   }
 
-  /**
-   * @brief Checks if file is readable
-   *
-   * @param p Path to file
-   * @return true
-   * @return false
-   */
-  bool is_file_good(const fs::path& p) {
-    std::ifstream ifs(p);
-    bool          good = ifs.good();
-    if (!good) {
-      m_comm.cout("WARNING: unable to open: ", p);
-    }
-    return good;
-  }
-
-  mutable std::vector<std::tuple<fs::path, size_t, size_t>> m_local_files;
-  ygm::comm&                                                m_comm;
-  std::vector<std::pair<fs::path, accessibility_tag>>       m_paths;
-  bool                                                      m_skip_first_line;
+  mutable std::vector<std::tuple<stdfs::path, size_t, size_t>>    m_local_files;
+  ygm::comm&                                                      m_comm;
+  std::vector<std::pair<stdfs::path, ygm::io::accessibility_tag>> m_paths;
+  bool m_skip_first_line;
 };
 
 }  // namespace ygm::io

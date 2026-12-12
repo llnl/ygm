@@ -6,5 +6,9 @@ RUN update-alternatives --install /usr/bin/clang-tidy clang-tidy /usr/bin/clang-
 
 RUN apt update && export DEBIAN_FRONTEND=noninteractive && apt -y install python3-sphinx python3-breathe doxygen python3-sphinx-rtd-theme
 
+#Python modules
+RUN apt -y install python3-pip python3-venv
+
 # Always build YGM tests in devcontainer
 ENV YGM_BUILD_TESTS=ON
+ENV YGM_INSTALL_PARQUET=ON

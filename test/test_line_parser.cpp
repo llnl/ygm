@@ -46,6 +46,21 @@ int main(int argc, char** argv) {
     test_line_parser_directory(world, "data/loremipsum/", 270);
   }
 
+  // A custom checker can reject a file that the default checker would read.
+  {
+    size_t checked{0};
+    ygm::io::line_parser parser(
+        world, {"data/short.txt"}, false, true, "",
+        [&checked](const fs::path& p) {
+          ++checked;
+          return p.filename() != "short.txt";
+        });
+    size_t lines{0};
+    parser.for_all([&lines](const std::string&) { ++lines; });
+    YGM_ASSERT_RELEASE(ygm::sum(checked, world) == 1);
+    YGM_ASSERT_RELEASE(ygm::sum(lines, world) == 0);
+  }
+
   return 0;
 }
 

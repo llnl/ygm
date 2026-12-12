@@ -3,7 +3,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdlib>
@@ -11,206 +10,21 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <arrow/filesystem/s3fs.h>
 #include <arrow/io/interfaces.h>
 #include <arrow/result.h>
 #include <arrow/status.h>
-#include <arrow/util/uri.h>
 #include <ygm/comm.hpp>
+#include <ygm/detail/ygm_ptr.hpp>
+#include <ygm/io/find_files.hpp>
+#include <ygm/io/s3_utils.hpp>
+
+#include "s3_test_utils.hpp"
 
 namespace {
-
-// Read and validate environment-based S3 settings without accessing a bucket.
-arrow::Result<arrow::fs::S3Options> create_s3_options() {
-  // AWS uses an access key ID (the API key) and a secret access key.
-  // Prefer environment variables over replacing these placeholders with
-  // secrets.
-  const std::string access_key_id_placeholder = "<placeholder key>";
-  const std::string secret_key_placeholder    = "<placeholder key>";
-
-  // S3_ENDPOINT_URL overrides this fallback. Empty selects the AWS endpoint.
-  const std::string endpoint_placeholder = "";
-  const std::string default_region       = "us-east-1";
-
-  auto environment_or = [](const char* name, const std::string& fallback) {
-    const char* value = std::getenv(name);
-    return value != nullptr && value[0] != '\0' ? std::string(value) : fallback;
-  };
-  const std::string access_key_id =
-      environment_or("S3_ACCESS_KEY_ID", access_key_id_placeholder);
-  const std::string secret_key =
-      environment_or("S3_SECRET_ACCESS_KEY", secret_key_placeholder);
-  const std::string session_token = environment_or("S3_SESSION_TOKEN", "");
-  const std::string endpoint_url =
-      environment_or("S3_ENDPOINT_URL", endpoint_placeholder);
-  const std::string region = environment_or("S3_REGION", default_region);
-
-  if (access_key_id == access_key_id_placeholder ||
-      secret_key == secret_key_placeholder) {
-    return arrow::Status::Invalid(
-        "Set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, or replace the "
-        "credential placeholders. Temporary credentials also require "
-        "S3_SESSION_TOKEN.");
-  }
-
-  auto options = arrow::fs::S3Options::FromAccessKey(access_key_id, secret_key,
-                                                     session_token);
-  options.region = region;
-
-  if (!endpoint_url.empty()) {
-    // Arrow expects the scheme separately from the endpoint host/port.
-    arrow::util::Uri endpoint;
-    const auto       status = endpoint.Parse(endpoint_url);
-    if (!status.ok()) {
-      return status;
-    }
-    if ((endpoint.scheme() != "https" && endpoint.scheme() != "http") ||
-        endpoint.host().empty() ||
-        (!endpoint.path().empty() && endpoint.path() != "/") ||
-        !endpoint.query_string().empty() || !endpoint.username().empty() ||
-        !endpoint.password().empty()) {
-      return arrow::Status::Invalid(
-          "The endpoint must be an HTTP or HTTPS URL containing only a host "
-          "and optional port, without credentials, a bucket path, or a query.");
-    }
-
-    options.scheme            = endpoint.scheme();
-    options.endpoint_override = arrow::util::UriEncodeHost(endpoint.host());
-    if (!endpoint.port_text().empty()) {
-      options.endpoint_override += ":" + endpoint.port_text();
-    }
-    // Use path-style bucket addressing for a custom endpoint.
-    options.force_virtual_addressing = false;
-  }
-
-  options.connect_timeout = 5.0;
-  options.retry_strategy =
-      arrow::fs::S3RetryStrategy::GetAwsStandardRetryStrategy(2);
-  return options;
-}
-
-// The caller must initialize S3 and keep it active until the filesystem is
-// destroyed. Return the filesystem so it can be used for subsequent requests.
-arrow::Result<std::shared_ptr<arrow::fs::S3FileSystem>> connect_to_bucket(
-    const arrow::fs::S3Options& options, const std::string& bucket) {
-  auto filesystem_result = arrow::fs::S3FileSystem::Make(options);
-  if (!filesystem_result.ok()) {
-    return filesystem_result.status();
-  }
-
-  // Creating the filesystem alone does not verify access. GetFileInfo on a
-  // bucket-only path performs a bucket metadata request without reading
-  // objects.
-  auto filesystem = *filesystem_result;
-  // Arrow S3 paths are "bucket/key", not "s3://bucket/key".
-  auto info_result = filesystem->GetFileInfo(bucket);
-  if (!info_result.ok()) {
-    return info_result.status();
-  }
-  if (!info_result->IsDirectory()) {
-    return arrow::Status::IOError("S3 bucket was not found: ", bucket);
-  }
-
-  return filesystem;
-}
-
-// S3FileSystem is not bound to a bucket. Keep returned keys bucket-relative,
-// preserving argument order and duplicates. Trailing-slash arguments expand to
-// files directly under that literal prefix, sorted by key. Recursive mode also
-// includes nested objects.
-// A nonempty extension is a literal, case-sensitive suffix filter.
-// Duplicate removal sorts the complete result and keeps each key only once.
-std::vector<std::string> find_s3_objects(
-    ygm::comm& world, arrow::fs::S3FileSystem& filesystem,
-    const std::string& bucket, const std::vector<std::string>& object_keys,
-    const std::string& extension = "", bool recursive = false,
-    bool remove_duplicates = false) {
-  bool all_found         = true;
-  auto matches_extension = [&extension](const std::string& key) {
-    return extension.empty() || key.ends_with(extension);
-  };
-  std::vector<std::string> found_keys;
-  found_keys.reserve(object_keys.size());
-  for (const auto& key : object_keys) {
-    const std::string object_path = bucket + "/" + key;
-    try {
-      if (key.ends_with('/')) {
-        arrow::fs::FileSelector selector;
-        selector.base_dir        = object_path;
-        selector.recursive       = recursive;
-        selector.allow_not_found = true;
-        auto objects_result      = filesystem.GetFileInfo(selector);
-        if (!objects_result.ok()) {
-          world.cerr0("WARNING: Could not list S3 prefix s3://", object_path,
-                      ": ", objects_result.status().ToString());
-          all_found = false;
-          continue;
-        }
-
-        auto& objects = *objects_result;
-        std::sort(objects.begin(), objects.end(),
-                  arrow::fs::FileInfo::ByPath());
-        bool matched = false;
-        for (const auto& object : objects) {
-          // Arrow may also return synthetic directories. Match the complete
-          // requested prefix, including '/', rather than a similar key name.
-          if (object.IsFile() && object.path().starts_with(object_path) &&
-              (recursive || object.path().find('/', object_path.size()) ==
-                                std::string::npos) &&
-              matches_extension(object.path())) {
-            world.cout0("s3://", object.path(), " (", object.size(), " bytes)");
-            found_keys.push_back(object.path().substr(bucket.size() + 1));
-            matched = true;
-          }
-        }
-        if (!matched) {
-          world.cerr0("WARNING: No objects found with S3 prefix s3://",
-                      object_path, extension.empty() ? "" : " and extension ",
-                      extension);
-          all_found = false;
-        }
-        continue;
-      }
-
-      // Explicit keys excluded by the filter do not require an S3 lookup.
-      if (!matches_extension(key)) {
-        continue;
-      }
-      auto info_result = filesystem.GetFileInfo(object_path);
-      if (!info_result.ok()) {
-        world.cerr0("WARNING: Could not verify s3://", object_path, ": ",
-                    info_result.status().ToString());
-        all_found = false;
-      } else if (info_result->type() == arrow::fs::FileType::NotFound) {
-        world.cerr0("WARNING: S3 object not found: s3://", object_path);
-        all_found = false;
-      } else if (!info_result->IsFile()) {
-        world.cerr0("WARNING: S3 path is not a readable object: s3://",
-                    object_path);
-        all_found = false;
-      } else {
-        world.cout0("s3://", object_path, " (", info_result->size(), " bytes)");
-        found_keys.push_back(key);
-      }
-    } catch (const std::exception& error) {
-      world.cerr0("WARNING: Could not verify s3://", object_path, ": ",
-                  error.what());
-      all_found = false;
-    }
-  }
-  if (!all_found) {
-    world.cerr0("WARNING: One or more S3 objects or prefixes were missing, ",
-                "had no matching objects, or could not be verified.");
-  }
-  if (remove_duplicates) {
-    std::sort(found_keys.begin(), found_keys.end());
-    found_keys.erase(std::unique(found_keys.begin(), found_keys.end()),
-                     found_keys.end());
-  }
-  return found_keys;
-}
 
 // Read in chunks rather than issuing an S3 request for every character or line.
 // Only the read buffer and the current line are retained in memory.
@@ -261,20 +75,20 @@ arrow::Result<size_t> read_lines(arrow::io::InputStream& stream, Function fn) {
 
 arrow::Status read_object(arrow::fs::S3FileSystem& filesystem,
                           const std::string& object_path, ygm::comm& world) {
-  // Opening rechecks metadata: an object can change after find_s3_objects.
+  // Opening rechecks metadata: an object can change after discovery.
   auto stream_result = filesystem.OpenInputStream(object_path);
   if (!stream_result.ok()) {
     return stream_result.status();
   }
   auto stream = *stream_result;
-  world.cout0("Reading s3://", object_path, ":");
-  auto line_count = read_lines(
-      *stream, [&world](const std::string& line) { world.cout0(line); });
+  world.cout("Reading s3://", object_path, ":");
+  // Consume every line without printing its contents; report the count below.
+  auto line_count = read_lines(*stream, [](const std::string&) {});
   // Close even if a read failed, preserving the original error.
   const auto close_status = stream->Close();
   const auto status = line_count.ok() ? close_status : line_count.status();
   if (status.ok()) {
-    world.cout0("Read ", *line_count, " lines from s3://", object_path, ".");
+    world.cout("Read ", *line_count, " lines from s3://", object_path, ".");
   }
   return status;
 }
@@ -284,15 +98,18 @@ arrow::Status read_object(arrow::fs::S3FileSystem& filesystem,
 int main(int argc, char** argv) {
   ygm::comm world(&argc, &argv);
 
-  const bool               help = argc == 2 && std::string(argv[1]) == "--help";
-  std::string              extension;
-  std::vector<std::string> positional_args;
-  bool                     extension_set     = false;
-  bool                     recursive         = false;
-  bool                     remove_duplicates = false;
-  bool                     parse_options     = true;
-  for (int i = 1; i < argc && !help; ++i) {
-    const std::string argument = argv[i];
+  const bool  help      = argc == 2 && std::string_view(argv[1]) == "--help";
+  bool        recursive = false;
+  bool        remove_duplicates = false;
+  std::string extension;
+  std::string bucket;
+  std::vector<std::string> s3_uris;
+
+  std::string parse_error;
+  bool        parse_options = true;
+  bool        extension_set = false;
+  for (int i = 1; i < argc && !help && parse_error.empty(); ++i) {
+    const std::string_view argument = argv[i];
     if (parse_options && argument == "--") {
       parse_options = false;
     } else if (parse_options && argument == "-r") {
@@ -301,144 +118,173 @@ int main(int argc, char** argv) {
       remove_duplicates = true;
     } else if (parse_options && argument == "-e") {
       if (extension_set) {
-        world.cerr0("Specify -e <extension> only once.");
-        return EXIT_FAILURE;
+        parse_error = "Specify -e <extension> only once.";
+      } else if (i + 1 == argc) {
+        parse_error = "The -e option requires an extension.";
+      } else {
+        const std::string_view next = argv[i + 1];
+        if (next == "-r" || next == "-d" || next == "-e" || next == "--") {
+          parse_error = "The -e option requires an extension.";
+        } else {
+          extension     = argv[++i];
+          extension_set = true;
+        }
       }
-      if (i + 1 >= argc || std::string(argv[i + 1]) == "-e" ||
-          std::string(argv[i + 1]) == "-r" ||
-          std::string(argv[i + 1]) == "-d" ||
-          std::string(argv[i + 1]) == "--") {
-        world.cerr0("The -e option requires an extension string.");
-        return EXIT_FAILURE;
+    } else if (bucket.empty()) {
+      if (argument.empty() || argument.find('/') != std::string_view::npos) {
+        parse_error =
+            "Provide a nonempty bucket name without s3:// or slashes.";
+      } else {
+        bucket = argument;
       }
-      extension     = argv[++i];
-      extension_set = true;
+    } else if (argument.empty() || argument.front() == '/' ||
+               argument.starts_with("s3://")) {
+      parse_error =
+          "Provide nonempty bucket-relative keys or prefixes without "
+          "s3:// or a leading slash: " +
+          std::string(argument);
     } else {
-      positional_args.push_back(argument);
+      s3_uris.push_back("s3://" + bucket + "/" + std::string(argument));
     }
   }
-  if (help || positional_args.size() < 2) {
-    world.cout0("Usage: ", argv[0],
-                " [-r] [-d] [-e <extension>] <bucket-name> <object-key-or-prefix> ",
-                "[<object-key-or-prefix> ...]");
-    world.cout0(
-        "-e requires a literal, case-sensitive suffix (e.g. .txt). ",
-        "It may appear before or after the positional arguments. ",
-        "Omitting it or using an empty string disables filtering. ",
-        "Use -- to end option parsing for literal keys such as -e, -r or -d.");
-    world.cout0("-r includes objects under nested prefixes. By default, only ",
-                "objects directly under each requested prefix are included.");
-    world.cout0("-d sorts the final list and removes duplicate object keys. ",
-                "By default, argument order and duplicates are preserved.");
-    world.cout0(
-        "S3 endpoint: S3_ENDPOINT_URL or the AWS endpoint for the region.");
-    world.cout0("Set S3_ENDPOINT_URL to override the endpoint placeholder. ",
-                "An empty fallback uses the AWS endpoint for the region.");
-    world.cout0("Set S3_REGION to override the default region (us-east-1). ",
-                "An unset or empty S3_REGION uses the default.");
-    world.cout0("Rank 0 checks each object, prints its size in bytes, ",
-                "then reads the found objects line by line in command-line ",
-                "order.");
-    world.cout0("Supply a bucket name without s3:// or an object path, and ",
-                "one or more object keys or prefixes relative to the bucket ",
-                "(e.g. path/file.txt). ",
-                "Set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY; ",
-                "set S3_SESSION_TOKEN for temporary credentials.");
-    world.cout0("An argument ending in / is a literal prefix. For example, ",
-                "logs/ includes logs/a.txt but excludes logs/archive/a.txt ",
-                "unless -r is given, and always excludes logs-old/a.txt. ",
-                "Each prefix's results are sorted by key. Duplicates are ",
-                "preserved unless -d is given.");
-    world.cout0("Missing or unverified objects generate warnings and are ",
-                "skipped. ",
-                "Empty or unverified prefixes also generate warnings. ",
-                "Connection or read failures make the exit status nonzero.");
+
+  if (!help && parse_error.empty() && s3_uris.empty()) {
+    parse_error = "Provide a bucket and at least one object key or prefix.";
+  }
+  if (help || !parse_error.empty()) {
+    if (!parse_error.empty()) {
+      world.cerr(parse_error);
+    }
+    world.cout("Usage: ", argv[0],
+               " [-r] [-d] [-e <extension>] <bucket> <key-or-prefix> ...");
+    world.cout("-r: recurse into prefixes ending in /. ",
+               "-d: sort and remove duplicate keys. ",
+               "-e: literal, case-sensitive suffix (e.g. .txt); ",
+               "an empty suffix or no -e disables filtering.");
+    world.cout("Options may appear before or after positional arguments. ",
+               "Use -- to stop option parsing. Use --help to show this help.");
+    world.cout("Use bucket-relative keys without s3:// or a leading slash. ",
+               "A trailing / expands a prefix; without -r, only its direct ",
+               "objects are included. Argument order and duplicates are ",
+               "preserved unless -d is supplied.");
+    world.cout("Set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY; ",
+               "set S3_SESSION_TOKEN for temporary credentials. ",
+               "S3_ENDPOINT_URL selects a custom endpoint; ",
+               "S3_REGION defaults to us-east-1.");
+    world.cout("Every rank checks bucket access and discovers objects. ",
+               "Rank 0 distributes its keys round robin. Each rank reads its ",
+               "assignments and reports per-object line counts.");
+    world.cout("Missing or unverifiable inputs are warned about and skipped. ",
+               "Setup or reading failures return a nonzero exit status.");
     return help ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 
-  const std::string bucket = positional_args.front();
-  if (bucket.empty() || bucket.find('/') != std::string::npos) {
-    world.cerr0("Provide a nonempty bucket name without s3:// or slashes.");
-    return EXIT_FAILURE;
-  }
-  const std::vector<std::string> object_keys(positional_args.begin() + 1,
-                                             positional_args.end());
-  for (const auto& key : object_keys) {
-    if (key.empty() || key.front() == '/' || key.starts_with("s3://")) {
-      world.cerr0("Provide nonempty object keys or prefixes without s3:// or ",
-                  "a leading slash. Invalid object key or prefix: ", key);
-      return EXIT_FAILURE;
-    }
+  using s3_objects = std::vector<std::pair<std::string, std::string>>;
+  bool                                   s3_initialized = false;
+  std::shared_ptr<arrow::fs::S3FileSystem> filesystem;
+  s3_objects                             found_objects;
+  s3_objects                             assigned_objects;
+
+  bool success = ygm::io::run_s3_step(world, "InitializeS3", [&]() {
+    auto options      = arrow::fs::S3GlobalOptions::Defaults();
+    options.log_level = arrow::fs::S3LogLevel::Off;
+    auto status       = arrow::fs::InitializeS3(options);
+    s3_initialized    = status.ok();
+    return status;
+  });
+
+  if (success) {
+    success = ygm::io::run_s3_step(world, "create_s3_filesystem", [&]() {
+      auto result = ygm::io::create_s3_filesystem();
+      if (!result.ok()) {
+        return result.status();
+      }
+      filesystem                = *result;
+      const auto        options = filesystem->options();
+      const std::string endpoint =
+          options.endpoint_override.empty()
+              ? "AWS endpoint selected from region"
+              : options.scheme + "://" + options.endpoint_override;
+      world.cout("S3 endpoint: ", endpoint, "; region: ", options.region);
+      return arrow::Status::OK();
+    });
   }
 
-  bool success = true;
-  if (world.rank0()) {
-    auto global_options      = arrow::fs::S3GlobalOptions::Defaults();
-    global_options.log_level = arrow::fs::S3LogLevel::Off;
-    auto status              = arrow::fs::InitializeS3(global_options);
-    if (status.ok()) {
-      try {
-        auto options_result = create_s3_options();
-        auto filesystem_result =
-            options_result.ok()
-                ? connect_to_bucket(*options_result, bucket)
-                : arrow::Result<std::shared_ptr<arrow::fs::S3FileSystem>>(
-                      options_result.status());
-        if (!filesystem_result.ok()) {
-          status = filesystem_result.status();
-        } else {
-          auto              filesystem = *filesystem_result;
-          const auto&       options    = *options_result;
-          const std::string endpoint_description =
-              options.endpoint_override.empty()
-                  ? "AWS endpoint selected from region"
-                  : options.scheme + "://" + options.endpoint_override;
-          world.cout0("Successfully accessed S3 bucket ", bucket, " at ",
-                      endpoint_description, " in region ", options.region, ".");
+  if (success) {
+    success = ygm::io::run_s3_step(world, "check_s3_bucket_access", [&]() {
+      auto status = ygm::io::check_s3_bucket_access(*filesystem, bucket);
+      if (status.ok()) {
+        world.cout("Successfully accessed S3 bucket ", bucket, ".");
+      }
+      return status;
+    });
+  }
 
-          const auto found_keys =
-              find_s3_objects(world, *filesystem, bucket, object_keys,
-                              extension, recursive, remove_duplicates);
-          for (const auto& key : found_keys) {
-            const std::string object_path = bucket + "/" + key;
-            world.cout0("Found S3 object: ", object_path);
-            /*
-            auto              object_status = arrow::Status::OK();
-            try {
-              object_status = read_object(*filesystem, object_path, world);
-            } catch (const std::exception& error) {
-              object_status = arrow::Status::UnknownError(error.what());
-            }
-            if (!object_status.ok()) {
-              world.cerr0("Failed to process s3://", object_path, ": ",
-                          object_status.ToString());
-              // Keep the first error, but still check and read subsequent
-              // keys.
-              if (status.ok()) {
-                status = object_status;
-              }
-            }
-            */
+  if (success) {
+    success = ygm::io::run_s3_step(world, "find_s3_files", [&]() {
+      found_objects = ygm::io::find_s3_files(
+          world, *filesystem, s3_uris, recursive, remove_duplicates, extension);
+      world.cout("Found ", found_objects.size(), " matching S3 objects.");
+      return arrow::Status::OK();
+    });
+  }
+
+  if (success) {
+    // Register all local vectors before rank 0 sends assignment batches.
+    auto assignments_ptr = world.make_ygm_ptr(assigned_objects);
+    success = ygm::io::run_s3_step(world, "assign_s3_objects", [&]() {
+      if (world.rank0()) {
+        std::vector<s3_objects> assignments(world.size());
+        for (size_t i = 0; i < found_objects.size(); ++i) {
+          assignments[i % world.size()].push_back(found_objects[i]);
+        }
+        for (int rank = 0; rank < world.size(); ++rank) {
+          world.cout("Assigning ", assignments[rank].size(),
+                     " S3 objects to rank ", rank, ".");
+          world.async(
+              rank,
+              [](ygm::ygm_ptr<s3_objects> destination,
+                 const s3_objects& objects) { *destination = objects; },
+              assignments_ptr, assignments[rank]);
+        }
+      }
+      // run_s3_step's full barrier completes delivery before reading starts.
+      return arrow::Status::OK();
+    });
+  }
+
+  if (success) {
+    success = ygm::io::run_s3_step(world, "read_assigned_s3_objects", [&]() {
+      world.cout("Received ", assigned_objects.size(), " assigned S3 objects.");
+      auto status = arrow::Status::OK();
+      for (const auto& [bucket_name, key] : assigned_objects) {
+        const std::string object_path   = bucket_name + "/" + key;
+        auto              object_status = arrow::Status::OK();
+        try {
+          object_status = read_object(*filesystem, object_path, world);
+        } catch (const std::exception& error) {
+          object_status = arrow::Status::UnknownError(error.what());
+        } catch (...) {
+          object_status = arrow::Status::UnknownError("Non-standard exception");
+        }
+        if (!object_status.ok()) {
+          world.cerr("Failed to read s3://", object_path, ": ",
+                     object_status.ToString());
+          // Keep the first error, but attempt every assigned object.
+          if (status.ok()) {
+            status = object_status;
           }
         }
-      } catch (const std::exception& error) {
-        status = arrow::Status::UnknownError(error.what());
       }
-
-      // All stream and filesystem handles are destroyed before finalizing
-      // S3.
-      const auto finalize_status = arrow::fs::FinalizeS3();
-      if (status.ok()) {
-        status = finalize_status;
-      }
-    }
-
-    success = status.ok();
-    if (!success) {
-      world.cerr0("S3 object reading failed: ", status.ToString());
-    }
+      return status;
+    });
   }
 
-  // Other ranks wait for object reading, then share the exit status.
-  return ygm::logical_and(success, world) ? EXIT_SUCCESS : EXIT_FAILURE;
+  // All ranks clean up, even if preparation or an object read failed.
+  const bool cleanup_success = ygm::io::run_s3_step(world, "FinalizeS3", [&]() {
+    filesystem.reset();
+    return s3_initialized ? arrow::fs::FinalizeS3() : arrow::Status::OK();
+  });
+
+  return success && cleanup_success ? EXIT_SUCCESS : EXIT_FAILURE;
 }

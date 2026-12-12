@@ -53,7 +53,12 @@ add_ygm_test(test_array)
 add_ygm_test(test_counting_set)
 add_ygm_test(test_disjoint_set)
 #add_ygm_test(test_container_serialization)
+
 add_ygm_test(test_line_parser)
+if (Arrow_FOUND AND Parquet_FOUND)
+    link_arrow_parquet(MPI_test_line_parser)
+endif ()    
+
 add_ygm_test(test_csv_parser)
 add_ygm_test(test_csv_headers)
 add_ygm_test(test_multi_output)
