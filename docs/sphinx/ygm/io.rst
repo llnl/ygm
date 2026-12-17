@@ -24,14 +24,29 @@ is executed on every line of text within the files. As an example, the following
   my_line_parser.for_all([&long_line_count](const std::string &line) {
     if (line.size() > 10) {
       ++long_line_count;
-    });
+     }
+   });
 
   long_line_count = ygm::sum(long_line_count, world);
 
-The line parser assigns contiguous chunks of the files being read to all ranks in the communicator (with a minimum size
-to avoid partitioning files into unrealistically small pieces). This splitting is done based on the number of bytes
-within files, with starting positions adjusted to the nearest newline. For this reason, it must be possible to process
-each line of the input files independently of all others, and there is not support for more complicated record parsing.
+Construct the line parser collectively. Its ``file_list`` assigns whole files by size to balance work among eligible
+ranks. Shared files can go to any rank; paths prefixed with ``local://`` stay on the node that discovered them.
+A single large file is read by one rank. Iteration and ``for_all`` read the calling rank's assignments without
+repartitioning. Records must still fit on a single line.
+
+When built with ``BUILD_ARROW``, the line parser also accepts a mix of filesystem paths and S3 URIs:
+
+.. code-block:: C++
+
+   ygm::io::line_parser parser(
+       world, s3_filesystem,
+       {"file1.txt", "local:///scratch/file2.txt", "s3://my-bucket/logs/"},
+       /*recursive=*/true);
+
+Construct this overload on all ranks with an initialized Arrow ``S3FileSystem`` that outlives the parser and its
+iterators. The parser's ``file_list`` discovers S3 objects on rank 0 and assigns whole objects by size, independently
+of filesystem file assignments. A URI ending in ``/`` selects objects under that prefix; ``recursive`` controls
+whether nested keys are included. Both range iteration and ``for_all`` read the assigned files and objects.
 
 YGM has parsers (often built on top of the ``ygm::io::line_parser``) for when data is provided in specific formats. These
 function in much the same way as the ``line_parser``, but do not require as much manual parsing of individual lines.
@@ -128,9 +143,23 @@ Parquet dataset, use:
 
    ygm::io::parquet_parser my_parquet_parser(world, {"file.parquet"});
 
-   my_parquet_parser.for_all({"string_column", "float_column"}(const auto &row_values) {
+   my_parquet_parser.for_all({"string_column", "float_column"}, [](const auto &row_values) {
     std::cout << std::get<std::string>(row_values[0]) << "\t" << std::get<float>(row_values[1]) << std::endl;
    });
+
+With ``BUILD_ARROW``, Parquet parsing also accepts mixed filesystem paths and S3 URIs:
+
+.. code-block:: C++
+
+   ygm::io::parquet_parser parser(
+       world, s3_filesystem,
+       {"file.parquet", "s3://my-bucket/data/"}, /*recursive=*/true);
+
+Construct the parser on all ranks. For S3 inputs, supply an initialized Arrow ``S3FileSystem`` on every rank and keep it
+alive until the parser is destroyed. Whole filesystem files and S3 objects are balanced independently by size.
+The parser checks Parquet metadata before including an input in the global file and row counts. Objects that fail the
+check are warned about and skipped. The parser reports a representative schema on every rank and assumes the inputs
+have compatible schemas. ``for_all`` and ``peek`` read only the calling rank's assignments.
 
 .. _Apache Arrow: https://arrow.apache.org/
 

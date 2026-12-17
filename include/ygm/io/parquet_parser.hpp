@@ -8,42 +8,36 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
-#include <fstream>
-#include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <regex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <ygm/comm.hpp>
-#include <ygm/detail/ygm_ptr.hpp>
+#include <ygm/io/find_files.hpp>
 
-#include <arrow/api.h>
-#include <arrow/io/file.h>
-#include <arrow/util/logging.h>
+#ifdef BUILD_ARROW
+#include <arrow/io/interfaces.h>
+#endif
 
 #include <parquet/api/reader.h>
-#include <parquet/exception.h>
 #include <parquet/metadata.h>
-#include <parquet/stream_reader.h>
 #include <parquet/types.h>
 
 namespace ygm::io {
-
-namespace {
-namespace stdfs = std::filesystem;
-}
 
 namespace detail {
 
@@ -88,170 +82,11 @@ inline std::ostream &operator<<(std::ostream &os, const parquet_data_type &t) {
   return os;
 }
 
-namespace fs_utility {
-
-/// @brief Returns a list of regular file paths from the given search paths.
-/// @param search_paths A list of paths to search.
-/// @param recursive If true, search recursively in directories.
-/// @param remove_duplicates If true, remove duplicate paths.
-/// @param good_file_checker User-defined function to check if the file is good.
-/// If the function returns false, the file is removed from the list. If the
-/// function is not provided, all files are considered good.
-/// @return A list of regular file paths.
-inline std::vector<stdfs::path> get_file_paths(
-    const std::vector<stdfs::path> &search_paths, const bool recursive = true,
-    const bool                              remove_duplicates = true,
-    const std::function<bool(stdfs::path)> &good_file_checker = nullptr) {
-  std::vector<stdfs::path> file_paths;
-  for (const auto &path : search_paths) {
-    if (path.empty()) {
-      continue;
-    }
-    // Memo: is_regular_file and is_directory works with symlinks
-    const auto status = stdfs::status(path);
-    if (stdfs::is_regular_file(status)) {
-      file_paths.push_back(path);
-    } else if (stdfs::is_directory(status)) {
-      // If the path is a directory, add all files in the directory
-      const auto opt = stdfs::directory_options::follow_directory_symlink |
-                       stdfs::directory_options::skip_permission_denied;
-      if (recursive) {
-        // Recursively add all files in the directory
-        for (const auto &entry :
-             stdfs::recursive_directory_iterator(path, opt)) {
-          if (stdfs::is_regular_file(entry.status())) {
-            file_paths.push_back(entry.path());
-          }
-        }
-      } else {
-        // Add all files in the directory
-        for (const auto &entry : stdfs::directory_iterator(path, opt)) {
-          if (stdfs::is_regular_file(entry.status())) {
-            file_paths.push_back(entry.path());
-          }
-        }
-      }
-    }
-  }
-
-  if (remove_duplicates) {
-    std::sort(file_paths.begin(), file_paths.end());
-    file_paths.erase(std::unique(file_paths.begin(), file_paths.end()),
-                     file_paths.end());
-  }
-
-  // Finally, filter out the files that are not 'good'.
-  if (good_file_checker) {
-    file_paths.erase(std::remove_if(file_paths.begin(), file_paths.end(),
-                                    [&](const stdfs::path &file_path) {
-                                      return !good_file_checker(file_path);
-                                    }),
-                     file_paths.end());
-  }
-
-  return file_paths;
-}
-
-/// @brief Returns a list of regular file paths from
-/// the given search paths. This function assumes that all ranks have the same
-/// global search paths and that all ranks on the same node have the same local
-/// search paths.
-/// @param string_paths A list of paths to search.
-/// @param comm A reference to a YGM communicator.
-/// @param recursive If true, search recursively in directories.
-/// @param remove_duplicates If true, remove duplicate paths.
-/// @param good_file_checker User-defined function to check if the file is good.
-/// If the function is not provided, all files are considered good.
-/// @param local_prefix A prefix for local paths.
-/// @return A pair of vectors containing local and global paths.
-/// Local paths are shared among ranks on the same node.
-/// Global paths are shared among all ranks.
-inline std::pair<std::vector<stdfs::path>, std::vector<stdfs::path>>
-get_file_paths(
-    const std::vector<std::string> &string_paths, ygm::comm &comm,
-    const bool recursive = true, const bool remove_duplicates = true,
-    const std::function<bool(stdfs::path)> &good_file_checker = nullptr,
-    const std::string                      &local_prefix      = "local://") {
-  // First, find file paths only on the local and global root ranks.
-  static std::vector<std::string> master_local_paths;
-  static std::vector<std::string> master_global_paths;
-  master_local_paths.clear();
-  master_global_paths.clear();
-  for (const auto &string_path : string_paths) {
-    if (string_path.starts_with(local_prefix)) {
-      if (comm.layout().local_id() == 0) {
-        // Remove the local prefix
-        stdfs::path path(string_path.substr(local_prefix.length()));
-        const auto  regular_file_paths = get_file_paths(
-            {path}, recursive, remove_duplicates, good_file_checker);
-        for (const auto &p : regular_file_paths) {
-          master_local_paths.push_back(p.string());
-        }
-      }
-    } else {
-      if (comm.rank0()) {
-        const auto regular_file_paths =
-            get_file_paths({stdfs::path(string_path)}, recursive,
-                           remove_duplicates, good_file_checker);
-        for (const auto &p : regular_file_paths) {
-          master_global_paths.push_back(p.string());
-        }
-      }
-    }
-  }
-
-  // Distribute the paths to other ranks.
-  static std::vector<stdfs::path> local_paths;
-  static std::vector<stdfs::path> global_paths;
-  local_paths.clear();
-  global_paths.clear();
-  comm.cf_barrier();
-
-  // Distribute the node local paths to all ranks on the same node.
-  if (comm.layout().local_id() == 0) {
-    for (const auto r : comm.layout().local_ranks()) {
-      comm.async(
-          r,
-          [](const auto &paths) {
-            for (const auto &p : paths) {
-              local_paths.push_back(stdfs::path(p));
-            }
-          },
-          master_local_paths);
-    }
-  }
-
-  // Distribute the global paths to all ranks.
-  if (comm.rank0()) {
-    comm.async_bcast(
-        [](const auto &paths) {
-          for (const auto &p : paths) {
-            global_paths.push_back(stdfs::path(p));
-          }
-        },
-        master_global_paths);
-  }
-  comm.barrier();
-
-  // Sort the paths to make sure the order is the same on all ranks.
-  std::sort(local_paths.begin(), local_paths.end());
-  std::sort(global_paths.begin(), global_paths.end());
-
-  return {local_paths, global_paths};
-}
-
-}  // namespace fs_utility
-
 }  // namespace detail
 
-// Parquet file parser
-// Only supports the plain encoding.
-// Do not support nested or hierarchical columns.
+/// Distributed Parquet reader with whole-file assignments.
+/// Nested or hierarchical columns are not supported.
 class parquet_parser {
- private:
-  using self_type = parquet_parser;
-  using ptr_type  = typename ygm::ygm_ptr<self_type>;
-
  public:
   // List of C++ types supported by this parser
   // Note: there is no uint types in Parquet
@@ -266,14 +101,34 @@ class parquet_parser {
     // This can happen due to unsupported data type or non-flat column
     // structure.
     bool unsupported{false};
+
+    template <typename Archive>
+    void serialize(Archive &archive) {
+      archive(type.type, name, unsupported);
+    }
   };
 
-  parquet_parser(ygm::comm &_comm, const std::vector<std::string> &stringpaths,
+  /// Collectively discover, assign, and inspect filesystem Parquet files.
+  parquet_parser(ygm::comm &comm, const std::vector<std::string> &stringpaths,
                  const bool recursive = false)
-      : m_comm(_comm), pthis(this, ygm::max(ptr_type::next_index(), _comm)) {
-    pthis.check(m_comm);
-    init(stringpaths, recursive);
+      : m_comm(comm),
+        m_file_list(comm, stringpaths, recursive, true, ".parquet",
+                    is_file_good) {
+    init();
   }
+
+#ifdef BUILD_ARROW
+  /// Collectively discover and assign filesystem files and S3 objects.
+  /// Each rank supplies an initialized S3 filesystem that outlives the parser.
+  parquet_parser(ygm::comm &comm, arrow::fs::S3FileSystem &filesystem,
+                 const std::vector<std::string> &paths_or_uris,
+                 const bool                      recursive = false)
+      : m_comm(comm),
+        m_file_list(comm, filesystem, paths_or_uris, recursive, true,
+                    ".parquet", is_file_good) {
+    init();
+  }
+#endif  // BUILD_ARROW
 
   ~parquet_parser() { m_comm.barrier(); }
 
@@ -281,14 +136,13 @@ class parquet_parser {
   /// The order of the schema is the same as the order of Parquet column
   /// indices (ascending order).
   /// This function assumes that all files have the same schema.
-  /// Returns an empty vector if there is no file the rank can read.
+  /// Available on every rank; empty when there are no accepted inputs.
   const std::vector<column_schema_type> &get_schema() const {
     return m_col_schema;
   }
 
-  // @brief Return full Parquet file schema directly returned by the Parqet
-  // reader as a string. This function assumes that all files have the same
-  // schema. Returns an empty string if there is no file the rank can read.
+  /// @brief Return the representative Parquet file schema as a string.
+  /// Available on every rank; empty when there are no accepted inputs.
   const std::string &schema_to_string() const { return m_schema_string; }
 
   /// @brief Read all rows and call the function for each row.
@@ -312,14 +166,11 @@ class parquet_parser {
   }
 
   /// @brief Return the first row assigned to the rank.
-  /// Return nullopt if no row was assgined.
+  /// Return nullopt if no row was assigned.
   std::optional<std::vector<parquet_type_variant>> peek() {
-    std::vector<parquet_type_variant> row;
+    std::optional<std::vector<parquet_type_variant>> row;
     read_parquet_files(
         [&row](const std::vector<parquet_type_variant> &r) { row = r; }, 1);
-    if (row.empty()) {
-      return std::nullopt;
-    }
     return row;
   }
 
@@ -330,124 +181,123 @@ class parquet_parser {
   size_t num_rows() const { return m_num_rows; }
 
  private:
-  // Open Parquet files and read schema.
-  void init(const std::vector<std::string> &stringpaths,
-            const bool                      recursive = false) {
-    clear();
-    find_paths(stringpaths, recursive);
-    if (!m_nlocal_paths.empty()) {
-      read_file_schema(m_nlocal_paths.front());
-    } else if (!m_global_paths.empty()) {
-      read_file_schema(m_global_paths.front());
-    }
-    count_all_rows();
-    m_comm.barrier();
-  }
-
-  // Clean up the internal state.
-  void clear() {
-    m_global_paths.clear();
-    m_nlocal_paths.clear();
-    m_col_schema.clear();
-    m_num_files = 0;
-    m_num_rows  = 0;
-  }
-
-  /// Count the number of lines in a file.
-  static size_t get_num_rows(const stdfs::path &input_filename) {
-    auto parquet_file_reader = open_file(input_filename);
-    std::shared_ptr<parquet::FileMetaData> file_metadata =
-        parquet_file_reader->metadata();
-    return file_metadata->num_rows();
-  }
-
-  void count_all_rows() {
-    size_t total_rows = 0;
-    for (size_t i = 0; i < m_nlocal_paths.size(); ++i) {
-      if (is_local_owner(i)) {
-        total_rows += get_num_rows(m_nlocal_paths[i]);
+  void init() {
+    size_t local_rows = 0;
+    bool   has_schema = false;
+    for (const auto &path : m_file_list.local_files()) {
+      if (inspect_input(path, has_schema, local_rows)) {
+        m_local_files.push_back(path);
       }
     }
-    for (size_t i = 0; i < m_global_paths.size(); ++i) {
-      if (is_owner(i)) {
-        total_rows += get_num_rows(m_global_paths[i]);
+    size_t local_files = m_local_files.size();
+#ifdef BUILD_ARROW
+    for (const auto &object : m_file_list.local_s3_objects()) {
+      // Keep the same hidden-file policy as for filesystem inputs.
+      const std::string_view key(object.key);
+      const auto             slash = key.rfind('/');
+      const auto filename = key.substr(slash == key.npos ? 0 : slash + 1);
+      if (!filename.starts_with('.') &&
+          inspect_input(object, has_schema, local_rows)) {
+        m_local_s3_objects.push_back(object);
       }
     }
-    m_num_rows = ::ygm::sum(total_rows, m_comm);
+    local_files += m_local_s3_objects.size();
+#endif
+    m_num_files = ::ygm::sum(local_files, m_comm);
+    m_num_rows  = ::ygm::sum(local_rows, m_comm);
+
+    // Choose the lowest rank with an accepted input. Idle ranks need the
+    // representative schema too, and an empty dataset has no schema source.
+    const int schema_rank =
+        ::ygm::min(has_schema ? m_comm.rank() : m_comm.size(), m_comm);
+    if (schema_rank != m_comm.size()) {
+      auto parser = m_comm.make_ygm_ptr(*this);
+      if (m_comm.rank() == schema_rank) {
+        m_comm.async_bcast(
+            [](ygm::ygm_ptr<parquet_parser>           dest,
+               const std::vector<column_schema_type> &schema,
+               const std::string                     &schema_string) {
+              dest->m_col_schema    = schema;
+              dest->m_schema_string = schema_string;
+            },
+            parser, m_col_schema, m_schema_string);
+      }
+      m_comm.barrier();
+    }
   }
 
-  /// Open a Parquet file and return a ParquetFileReader object.
+  static std::string input_name(const stdfs::path &path) {
+    return path.string();
+  }
+
   static std::unique_ptr<parquet::ParquetFileReader> open_file(
-      const stdfs::path &input_path, bool rethrow_exception = true) {
-    std::unique_ptr<parquet::ParquetFileReader> parquet_reader;
+      const stdfs::path &path) {
+    return parquet::ParquetFileReader::OpenFile(path.string());
+  }
+
+#ifdef BUILD_ARROW
+  static std::string input_name(const s3_object_info &object) {
+    return "s3://" + object.bucket + "/" + object.key;
+  }
+
+  std::unique_ptr<parquet::ParquetFileReader> open_file(
+      const s3_object_info &object) const {
+    auto file = m_file_list.s3_filesystem()->OpenInputFile(object.bucket + "/" +
+                                                           object.key);
+    if (!file.ok()) {
+      throw std::runtime_error(file.status().ToString());
+    }
+    return parquet::ParquetFileReader::Open(std::move(*file));
+  }
+#endif
+
+  // Called by file_list before partitioning filesystem inputs. Format
+  // validation requires a readable Parquet footer, not just an extension.
+  static bool is_file_good(const stdfs::path &path) {
+    if (path.filename().string().starts_with('.')) {
+      return false;
+    }
     try {
-      parquet_reader = parquet::ParquetFileReader::OpenFile(input_path);
-    } catch (...) {
-      std::cerr << "Cannot open Parquet file: " << input_path << std::endl;
-      if (rethrow_exception) {
-        throw;
+      return open_file(path) != nullptr;
+    } catch (const std::exception &e) {
+      std::cerr << "WARNING: Cannot open Parquet file: " << path << ": "
+                << e.what() << std::endl;
+      return false;
+    }
+  }
+
+  template <typename Input>
+  bool inspect_input(const Input &input, bool &has_schema, size_t &local_rows) {
+    try {
+      auto       reader   = open_file(input);
+      const auto metadata = reader->metadata();
+      if (metadata->num_rows() < 0) {
+        throw std::runtime_error("negative row count in Parquet metadata");
       }
-      return nullptr;
-    }
-
-    return parquet_reader;
-  }
-
-  void find_paths(const std::vector<std::string> &str_paths, bool recursive) {
-    std::tie(m_nlocal_paths, m_global_paths) =
-        detail::fs_utility::get_file_paths(
-            str_paths, m_comm, recursive, true,
-            [this](const stdfs::path &p) { return is_file_good(p); });
-
-    // Sort the paths to make sure the order is the same on all ranks.
-    std::sort(m_nlocal_paths.begin(), m_nlocal_paths.end());
-    std::sort(m_global_paths.begin(), m_global_paths.end());
-
-    const size_t gcnt = m_comm.rank0() ? m_global_paths.size() : 0;
-    const size_t lcnt =
-        m_comm.layout().local_id() == 0 ? m_nlocal_paths.size() : 0;
-    m_num_files = ::ygm::sum(lcnt, m_comm) + ::ygm::sum(gcnt, m_comm);
-  }
-
-  /// Check if the file is legit.
-  bool is_file_good(const stdfs::path &p) {
-    if (p.empty()) {
+      if (!has_schema) {
+        m_col_schema    = read_file_schema(*metadata->schema());
+        m_schema_string = metadata->schema()->ToString();
+        has_schema      = true;
+      }
+      local_rows += static_cast<size_t>(metadata->num_rows());
+      return true;
+    } catch (const std::exception &e) {
+      m_comm.cerr("WARNING: Skipping Parquet input ", input_name(input), ": ",
+                  e.what());
       return false;
     }
-
-    // skip hidden files
-    if (p.filename().string()[0] == '.') {
-      return false;
-    }
-
-    // Accept only files with .parquet extension
-    if (p.extension() != ".parquet") {
-      return false;
-    }
-
-    // Make sure the file is openable
-    const bool rethrow_exception = false;
-    const bool openable          = open_file(p, rethrow_exception) != nullptr;
-    return openable;
   }
 
-  void read_file_schema(const stdfs::path &path) {
-    auto reader = open_file(path);
-    if (reader == nullptr) {
-      throw std::runtime_error("Failed to open the file: " + path.string());
-    }
-
-    // Get the file schema
-    parquet::SchemaDescriptor const *const file_schema =
-        reader->metadata()->schema();
-
-    const size_t num_cols = file_schema->num_columns();
-    m_col_schema.resize(num_cols);
+  static std::vector<column_schema_type> read_file_schema(
+      const parquet::SchemaDescriptor &file_schema) {
+    const size_t                    num_cols = file_schema.num_columns();
+    std::vector<column_schema_type> schema;
+    schema.reserve(num_cols);
     for (size_t i = 0; i < num_cols; ++i) {
       // Assumes that Parquet column index space is contiguous, i.e., [0,
       // num_cols).
-      parquet::ColumnDescriptor const *const column = file_schema->Column(i);
-      auto ptype = detail::parquet_data_type{column->physical_type()};
+      const auto *column = file_schema.Column(i);
+      auto        ptype  = detail::parquet_data_type{column->physical_type()};
       // Check if the type is supported
       bool unsupported = !detail::is_supported_parquet_type(ptype.type);
       // Check if the column is flat
@@ -458,10 +308,10 @@ class parquet_parser {
         // Memo: for definition and repetition levels, see
         // https://blog.x.com/engineering/en_us/a/2013/dremel-made-simple-with-parquet
       }
-      m_col_schema[i] = {
-          .type = ptype, .name = column->name(), .unsupported = unsupported};
+      schema.push_back(
+          {.type = ptype, .name = column->name(), .unsupported = unsupported});
     }
-    m_schema_string = file_schema->ToString();
+    return schema;
   }
 
   /// Read multiple parquet files in parallel (MPI)
@@ -471,55 +321,35 @@ class parquet_parser {
   void read_parquet_files(
       Function fn, const size_t max_num_rows_to_read,
       std::optional<std::vector<std::string>> columns = std::nullopt) {
-    size_t count_rows = 0;
-    for (size_t i = 0; i < m_nlocal_paths.size(); ++i) {
-      if (is_local_owner(i)) {
-        assert(max_num_rows_to_read >= count_rows);
+    size_t     count_rows    = 0;
+    const auto read_assigned = [&](const auto &inputs) {
+      for (const auto &input : inputs) {
+        if (count_rows == max_num_rows_to_read) {
+          break;
+        }
         count_rows += read_parquet_file(
-            m_nlocal_paths[i], fn, max_num_rows_to_read - count_rows, columns);
+            input, fn, max_num_rows_to_read - count_rows, columns);
       }
-      assert(count_rows <= max_num_rows_to_read);
-      if (count_rows >= max_num_rows_to_read) {
-        break;
-      }
-    }
-
-    for (size_t i = 0; i < m_global_paths.size(); ++i) {
-      if (is_owner(i)) {
-        assert(max_num_rows_to_read >= count_rows);
-        count_rows += read_parquet_file(
-            m_global_paths[i], fn, max_num_rows_to_read - count_rows, columns);
-      }
-      assert(count_rows <= max_num_rows_to_read);
-      if (count_rows >= max_num_rows_to_read) {
-        break;
-      }
-    }
-  }
-
-  bool is_owner(const size_t item_id) const {
-    return size_t(m_comm.rank()) == (item_id % m_comm.size());
-  }
-
-  bool is_local_owner(const size_t item_id) const {
-    return size_t(m_comm.layout().local_id()) ==
-           (item_id % m_comm.layout().local_size());
+    };
+    read_assigned(m_local_files);
+#ifdef BUILD_ARROW
+    read_assigned(m_local_s3_objects);
+#endif
   }
 
   /// Read a parquet file and call a function for each row.
   /// If 'columns' is not empty, only the specified columns are read.
-  template <typename Function>
+  template <typename Input, typename Function>
     requires std::invocable<Function, const std::vector<parquet_type_variant> &>
   size_t read_parquet_file(
-      const stdfs::path &file_path, Function fn,
-      const size_t                            max_num_rows_to_read,
-      std::optional<std::vector<std::string>> columns_to_read = std::nullopt) {
-    m_comm.log(log_level::info,
-               std::string("Beginning to read file ") + file_path.string());
+      const Input &input, Function &fn, const size_t max_num_rows_to_read,
+      const std::optional<std::vector<std::string>> &columns_to_read) {
+    const auto name = input_name(input);
+    m_comm.log(log_level::info, "Beginning to read file " + name);
     size_t num_read_rows = 0;
     try {
       // Create a ParquetReader instance
-      auto parquet_reader = parquet::ParquetFileReader::OpenFile(file_path);
+      auto parquet_reader = open_file(input);
 
       // Get the File MetaData
       std::shared_ptr<parquet::FileMetaData> file_metadata =
@@ -527,6 +357,9 @@ class parquet_parser {
 
       // Get the number of Columns
       const size_t num_columns = file_metadata->num_columns();
+      if (num_columns != m_col_schema.size()) {
+        throw std::runtime_error("Incompatible Parquet column count");
+      }
 
       // Find the column indices to read
       // Also, remove unsupported columns from the read list
@@ -579,9 +412,17 @@ class parquet_parser {
             continue;
           }
 
-          std::shared_ptr<parquet::ColumnReader> column_reader =
-              row_group_reader->Column(column_indices[ci]);
-          auto &col_metadata = m_col_schema.at(column_indices[ci]);
+          const auto &col_metadata = m_col_schema[column_indices[ci]];
+          const auto *column =
+              file_metadata->schema()->Column(column_indices[ci]);
+          // Avoid dispatching to the wrong typed reader on a mismatched file.
+          if (!col_metadata.type.equal(column->physical_type()) ||
+              column->max_definition_level() != 1 ||
+              column->max_repetition_level() != 0) {
+            throw std::runtime_error("Incompatible Parquet column: " +
+                                     col_metadata.name);
+          }
+          auto column_reader = row_group_reader->Column(column_indices[ci]);
           assert(!col_metadata.unsupported);
 
           // Read the all column data of the row group
@@ -635,17 +476,11 @@ class parquet_parser {
           ++num_read_rows;
         }
       }
-      std::string msg("Finished reading file ");
-      m_comm.log(log_level::info, msg + file_path.string());
-      // m_comm.log(log_level::info, "{}", msg);
+      m_comm.log(log_level::info, "Finished reading file " + name);
     } catch (const std::exception &e) {
-      std::string msg("Error while reading file ");
-      m_comm.log(
-          log_level::error,
-          msg + file_path.string() + std::string(": ") + std::string(e.what()));
-      // rethrow the exception
-      std::cerr << "Error reading Parquet file: " << file_path << " "
-                << e.what() << std::endl;
+      m_comm.log(log_level::error,
+                 "Error while reading file " + name + ": " + e.what());
+      m_comm.cerr("Error reading Parquet file: ", name, ": ", e.what());
       throw;
     }
 
@@ -700,10 +535,12 @@ class parquet_parser {
     return read_values;
   }
 
-  ygm::comm                      &m_comm;
-  ptr_type                        pthis;
-  std::vector<stdfs::path>        m_nlocal_paths;
-  std::vector<stdfs::path>        m_global_paths;
+  ygm::comm               &m_comm;
+  file_list                m_file_list;
+  std::vector<stdfs::path> m_local_files;
+#ifdef BUILD_ARROW
+  std::vector<s3_object_info> m_local_s3_objects;
+#endif
   std::vector<column_schema_type> m_col_schema;
   std::string                     m_schema_string;
   size_t                          m_num_files{0};  // #of all files
