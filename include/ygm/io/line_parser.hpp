@@ -5,52 +5,149 @@
 
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iostream>
+#include <iterator>
+#include <locale>
+#include <memory>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
+#include <ygm/comm.hpp>
 #include <ygm/container/detail/base_iteration.hpp>
+#include <ygm/io/find_files.hpp>
+#include <ygm/utility/assert.hpp>
+
+#ifdef BUILD_ARROW
+#include <arrow/buffer.h>
+#include <arrow/io/interfaces.h>
+
+#include <stdexcept>
+#include <string_view>
+#endif
 
 namespace ygm::io {
 
-namespace fs = std::filesystem;
+namespace stdfs = std::filesystem;
 
 /**
- * @brief Distributed text file parsing.
+ * @brief Distributed text parsing with whole-file assignments.
  */
 class line_parser : public ygm::container::detail::base_iteration_value<
                         line_parser, std::tuple<std::string>> {
  public:
   using for_all_args = std::tuple<std::string>;
 
- private:
-  // enum for tracking storage accessiblity
-  enum class accessibility_tag { distributed, local };
-
- public:
   /**
-   * @brief Construct a new line parser object
+   * @brief Collectively discover and assign whole files to ranks.
    *
    * @param comm Communicator to use for communication
    * @param stringpaths Vector of paths to files to read
-   * @param node_local_filesystem True if paths are to a node-local filesystem
    * @param recursive True if directory traversal should be recursive
+   * @param remove_duplicates True if duplicate paths should be removed
+   * @param extension Optional file extension filter
+   * @param good_file_checker Predicate to accept a file; defaults to checking
+   * whether it can be opened for reading
    */
   line_parser(ygm::comm& comm, const std::vector<std::string>& stringpaths,
-              [[maybe_unused]] bool node_local_filesystem = false,
-              bool                  recursive             = false)
-      : m_comm(comm), m_skip_first_line(false) {
-    check_paths(stringpaths, recursive);
-    // if (node_local_filesystem) {
-    // YGM_ASSERT_RELEASE(false);
-    // check_paths(stringpaths, recursive);
-    //} else {
-    // if (m_comm.rank0()) {
-    // check_paths(stringpaths, recursive);
-    //}
-    //}
+              bool recursive = false, bool remove_duplicates = true,
+              const std::string&                             extension = "",
+              const std::function<bool(const stdfs::path&)>& good_file_checker =
+                  default_good_file_checker)
+      : m_comm(comm),
+        m_file_list(comm, stringpaths, recursive, remove_duplicates, extension,
+                    good_file_checker) {}
+
+#ifdef BUILD_ARROW
+  /**
+   * @brief Discover and independently assign whole files and whole S3 objects.
+   *
+   * Collective on comm. Each rank supplies an initialized filesystem that must
+   * outlive the parser and its iterators. Rank 0 discovers S3 objects; all
+   * ranks must be able to read their assignments. The custom checker applies
+   * only to filesystem paths.
+   */
+  line_parser(ygm::comm& comm, arrow::fs::S3FileSystem& filesystem,
+              const std::vector<std::string>& paths_or_uris,
+              bool recursive = false, bool remove_duplicates = true,
+              const std::string&                             extension = "",
+              const std::function<bool(const stdfs::path&)>& good_file_checker =
+                  default_good_file_checker)
+      : m_comm(comm),
+        m_file_list(comm, filesystem, paths_or_uris, recursive,
+                    remove_duplicates, extension, good_file_checker) {}
+#endif
+
+ private:
+  static bool default_good_file_checker(const stdfs::path& p) {
+    std::ifstream ifs(p);
+    bool          good = ifs.good();
+    if (!good) {
+      std::cout << "WARNING: unable to open: " << p << std::endl;
+    }
+    return good;
   }
 
+#ifdef BUILD_ARROW
+  // Keep a chunk of the object and assemble one line at a time.
+  class s3_line_stream {
+   public:
+    void open(arrow::fs::S3FileSystem& filesystem,
+              const s3_object_info&    object) {
+      m_path      = object.bucket + "/" + object.key;
+      auto stream = filesystem.OpenInputStream(m_path);
+      check_status(stream.status());
+      m_stream = std::move(*stream);
+    }
+
+    bool is_open() const { return static_cast<bool>(m_stream); }
+
+    bool getline(std::string& line) {
+      line.clear();
+      while (true) {
+        if (m_remaining.empty()) {
+          auto buffer = m_stream->Read(1024 * 1024);
+          check_status(buffer.status());
+          m_buffer = std::move(*buffer);
+          if (m_buffer->size() == 0) {
+            check_status(m_stream->Close());
+            m_stream.reset();
+            m_buffer.reset();
+            // Return a final unterminated line, but not an extra line at EOF.
+            return !line.empty();
+          }
+          m_remaining = static_cast<std::string_view>(*m_buffer);
+        }
+        const auto newline = m_remaining.find('\n');
+        line.append(m_remaining.substr(0, newline));
+        if (newline != std::string_view::npos) {
+          m_remaining.remove_prefix(newline + 1);
+          return true;
+        }
+        m_remaining = {};
+      }
+    }
+
+   private:
+    void check_status(const arrow::Status& status) const {
+      if (!status.ok()) {
+        throw std::runtime_error("Cannot read s3://" + m_path + ": " +
+                                 status.ToString());
+      }
+    }
+
+    std::string                             m_path;
+    std::shared_ptr<arrow::io::InputStream> m_stream;
+    std::shared_ptr<arrow::Buffer>          m_buffer;
+    std::string_view                        m_remaining;
+  };
+#endif
+
+ public:
   class iterator {
    public:
     using iterator_category = std::input_iterator_tag;
@@ -94,64 +191,72 @@ class line_parser : public ygm::container::detail::base_iteration_value<
     friend class line_parser;
 
     struct impl {
-      const std::vector<std::tuple<fs::path, size_t, size_t>>* files{nullptr};
-      size_t        file_index{static_cast<size_t>(-1)};
-      std::ifstream ifs;
-      size_t        bytes_end{0};
-      bool          first_line_of_file{false};
-      bool          skip_first_line{false};
-      std::string   current_line;
-      bool          valid{false};
+      const std::vector<stdfs::path>* files{nullptr};
+      size_t                          next_file{0};
+      std::ifstream                   ifs;
+      bool                            first_line_of_file{false};
+      bool                            skip_first_line{false};
+      std::string                     current_line;
+      bool                            valid{false};
 
-      void open_file_at(size_t idx) {
-        file_index                            = idx;
-        const auto& [path, bytes_begin, bend] = (*files)[idx];
-        bytes_end                             = bend;
-        if (ifs.is_open()) ifs.close();
-        ifs.clear();
-        ifs.open(path);
-        YGM_ASSERT_RELEASE(ifs.good());
-        ifs.imbue(std::locale::classic());
-        // Throw away line containing bytes_begin, as it was read by the
-        // previous rank (unless it corresponds to the start of the file).
-        if (bytes_begin > 0) {
-          ifs.seekg(bytes_begin);
-          std::string throwaway;
-          std::getline(ifs, throwaway);
-          first_line_of_file = false;
-        } else {
+#ifdef BUILD_ARROW
+      arrow::fs::S3FileSystem*           s3_filesystem{nullptr};
+      const std::vector<s3_object_info>* s3_objects{nullptr};
+      size_t                             next_s3_object{0};
+      s3_line_stream                     s3_stream;
+
+      bool read_s3_line() {
+        while (s3_objects != nullptr) {
+          if (!s3_stream.is_open()) {
+            if (next_s3_object == s3_objects->size()) {
+              return false;
+            }
+            s3_stream.open(*s3_filesystem, (*s3_objects)[next_s3_object++]);
+            first_line_of_file = true;
+          }
+          if (s3_stream.getline(current_line)) {
+            return true;
+          }
+        }
+        return false;
+      }
+#endif
+
+      bool read_file_line() {
+        while (true) {
+          if (ifs.is_open() && std::getline(ifs, current_line)) {
+            return true;
+          }
+          // Current file (if any) is exhausted; move to the next one.
+          if (ifs.is_open()) ifs.close();
+          if (next_file == files->size()) {
+            return false;
+          }
+          ifs.open((*files)[next_file++]);
+          YGM_ASSERT_RELEASE(ifs.good());
+          ifs.imbue(std::locale::classic());
           first_line_of_file = true;
         }
       }
 
-      // Advances to the next line this iterator should yield, moving on
-      // to subsequent files as each is exhausted. Sets valid=false once
-      // every assigned file has been fully consumed.
+      // Consume filesystem assignments first, followed by whole S3 objects.
       void advance() {
-        while (true) {
-          if (ifs.is_open() && ifs.tellg() <= std::streamoff(bytes_end) &&
-              std::getline(ifs, current_line)) {
-            if (not current_line.empty() && current_line.back() == 0x0D) {
-              current_line.resize(current_line.size() - 1);
-            }
-            bool is_first      = first_line_of_file;
-            first_line_of_file = false;
-            if (is_first && skip_first_line) {
-              continue;  // discard, keep reading
-            }
+        while (read_file_line()
+#ifdef BUILD_ARROW
+               || read_s3_line()
+#endif
+        ) {
+          if (!current_line.empty() && current_line.back() == '\r') {
+            current_line.pop_back();
+          }
+          const bool skip    = first_line_of_file && skip_first_line;
+          first_line_of_file = false;
+          if (!skip) {
             valid = true;
             return;
           }
-          // Current file (if any) is exhausted; move to the next one.
-          if (ifs.is_open()) ifs.close();
-          size_t next_index =
-              (file_index == static_cast<size_t>(-1)) ? 0 : file_index + 1;
-          if (!files || next_index >= files->size()) {
-            valid = false;
-            return;
-          }
-          open_file_at(next_index);
         }
+        valid = false;
       }
     };
 
@@ -177,14 +282,36 @@ class line_parser : public ygm::container::detail::base_iteration_value<
 
   std::string read_first_line() {
     std::string line;
-    if (m_comm.rank0()) {
-      std::ifstream ifs(m_paths[0].first);
+    const auto& paths = m_file_list.paths();
+    if (m_comm.rank0() && !paths.empty()) {
+      std::ifstream ifs(paths.front().first);
       std::getline(ifs, line);
     }
-
-    line = m_comm.mpi_bcast(line, 0, m_comm.get_mpi_comm());
-
-    return line;
+#ifdef BUILD_ARROW
+    if (auto* filesystem = m_file_list.s3_filesystem()) {
+      const auto& s3_objects = m_file_list.s3_objects();
+      std::string read_error;
+      if (m_comm.rank0() && paths.empty() && !s3_objects.empty()) {
+        try {
+          s3_line_stream stream;
+          stream.open(*filesystem, s3_objects.front());
+          stream.getline(line);
+          if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+          }
+        } catch (const std::exception& error) {
+          read_error = error.what();
+        }
+      }
+      auto result = m_comm.mpi_bcast(
+          std::make_pair(std::move(line), std::move(read_error)), 0);
+      if (!result.second.empty()) {
+        throw std::runtime_error(result.second);
+      }
+      return std::move(result.first);
+    }
+#endif
+    return m_comm.mpi_bcast(line, 0, m_comm.get_mpi_comm());
   }
 
   void set_skip_first_line(bool skip_first) { m_skip_first_line = skip_first; }
@@ -198,10 +325,18 @@ class line_parser : public ygm::container::detail::base_iteration_value<
    * to this rank.
    */
   iterator begin() const {
-    partition_files();
+    /// @note partition_files(); and partition_s3_objects() happened earlier.
+    /// A partition member function could be added to file_list class and called
+    /// here instead of happening during construction.
     auto impl             = std::make_shared<iterator::impl>();
-    impl->files           = &m_local_files;
+    impl->files           = &m_file_list.local_files();
     impl->skip_first_line = m_skip_first_line;
+#ifdef BUILD_ARROW
+    if (auto* filesystem = m_file_list.s3_filesystem()) {
+      impl->s3_filesystem = filesystem;
+      impl->s3_objects    = &m_file_list.local_s3_objects();
+    }
+#endif
     impl->advance();
     return iterator(impl);
   }
@@ -212,257 +347,9 @@ class line_parser : public ygm::container::detail::base_iteration_value<
   iterator end() const { return iterator(); }
 
  private:
-  /**
-   * @brief Check readability of paths and iterates through directories
-   *
-   * @param stringpaths Vector of paths to check
-   * @param recursive True if directory traversal should be recursive
-   */
-  void check_paths(const std::vector<std::string>& stringpaths,
-                   bool                            recursive) {
-    for (const std::string& strp : stringpaths) {
-      if (strp.starts_with("local://")) {
-        if (m_comm.layout().local_id() == 0) {
-          fs::path p(strp.substr(8));  // Remove prefix
-          if (fs::exists(p)) {
-            if (fs::is_regular_file(p)) {
-              if (is_file_good(p)) {
-                m_paths.push_back(std::make_pair(p, accessibility_tag::local));
-              }
-            } else if (fs::is_directory(p)) {
-              if (recursive) {
-                //
-                // If a directory & user requested recursive
-                const std::filesystem::recursive_directory_iterator end;
-                for (std::filesystem::recursive_directory_iterator itr{p};
-                     itr != end; itr++) {
-                  if (fs::is_regular_file(itr->path())) {
-                    if (is_file_good(itr->path())) {
-                      m_paths.push_back(std::make_pair(
-                          itr->path(), accessibility_tag::local));
-                    }
-                  }
-                }
-              } else {
-                //
-                // If a directory & user did not request recursive
-                const std::filesystem::directory_iterator end;
-                for (std::filesystem::directory_iterator itr{p}; itr != end;
-                     itr++) {
-                  if (fs::is_regular_file(itr->path())) {
-                    if (is_file_good(itr->path())) {
-                      m_paths.push_back(std::make_pair(
-                          itr->path(), accessibility_tag::local));
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      } else {
-        // Assign distributed files to rank 0 for splitting
-        if (m_comm.rank0()) {
-          fs::path p(strp);
-          if (fs::exists(p)) {
-            if (fs::is_regular_file(p)) {
-              if (is_file_good(p)) {
-                m_paths.push_back(
-                    std::make_pair(p, accessibility_tag::distributed));
-              }
-            } else if (fs::is_directory(p)) {
-              if (recursive) {
-                //
-                // If a directory & user requested recursive
-                const std::filesystem::recursive_directory_iterator end;
-                for (std::filesystem::recursive_directory_iterator itr{p};
-                     itr != end; itr++) {
-                  if (fs::is_regular_file(itr->path())) {
-                    if (is_file_good(itr->path())) {
-                      m_paths.push_back(std::make_pair(
-                          itr->path(), accessibility_tag::distributed));
-                    }
-                  }
-                }
-              } else {
-                //
-                // If a directory & user did not request recursive
-                const std::filesystem::directory_iterator end;
-                for (std::filesystem::directory_iterator itr{p}; itr != end;
-                     itr++) {
-                  if (fs::is_regular_file(itr->path())) {
-                    if (is_file_good(itr->path())) {
-                      m_paths.push_back(std::make_pair(
-                          itr->path(), accessibility_tag::distributed));
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    //
-    // Remove duplicate paths
-    std::sort(m_paths.begin(), m_paths.end());
-    m_paths.erase(std::unique(m_paths.begin(), m_paths.end()), m_paths.end());
-  }
-
-  void partition_files() const {
-    m_local_files.clear();
-
-    ygm::ygm_ptr<std::vector<std::tuple<fs::path, size_t, size_t>>>
-        p_my_file_paths = m_comm.make_ygm_ptr(m_local_files);
-
-    //
-    //  Splits files over ranks by file size.   8MB is smallest granularity.
-    //  This approach could be improved by having rank_layout information.
-    // Starts with distributed files from rank 0
-    m_comm.barrier();
-    if (m_comm.rank0()) {
-      std::vector<std::tuple<fs::path, size_t, size_t>> remaining_files;
-      size_t                                            total_size{0};
-      for (size_t i = 0; i < m_paths.size(); ++i) {
-        if (m_paths[i].second == accessibility_tag::distributed) {
-          size_t fsize = fs::file_size(m_paths[i].first);
-          total_size += fsize;
-          remaining_files.push_back(
-              std::make_tuple(m_paths[i].first, size_t(0), fsize));
-        }
-      }
-
-      if (total_size > 0) {
-        size_t bytes_per_rank =
-            std::max((total_size / m_comm.size()) + 1, size_t(8 * 1024 * 1024));
-        for (int rank = 0; rank < m_comm.size(); ++rank) {
-          size_t remaining_budget = bytes_per_rank;
-          while (remaining_budget > 0 && !remaining_files.empty()) {
-            size_t file_remaining = std::get<2>(remaining_files.back()) -
-                                    std::get<1>(remaining_files.back());
-            size_t& cur_position = std::get<1>(remaining_files.back());
-            if (file_remaining > remaining_budget) {
-              m_comm.async(
-                  rank,
-                  [](ygm::ygm_ptr<
-                         std::vector<std::tuple<fs::path, size_t, size_t>>>
-                                        p_local_file_paths,
-                     const std::string& fname, size_t bytes_begin,
-                     size_t bytes_end) {
-                    p_local_file_paths->push_back(
-                        {fs::path(fname), bytes_begin, bytes_end});
-                  },
-                  p_my_file_paths,
-                  (std::string)std::get<0>(remaining_files.back()),
-                  cur_position, cur_position + remaining_budget);
-              cur_position += remaining_budget;
-              remaining_budget = 0;
-            } else if (file_remaining <= remaining_budget) {
-              m_comm.async(
-                  rank,
-                  [](ygm::ygm_ptr<
-                         std::vector<std::tuple<fs::path, size_t, size_t>>>
-                                        p_local_file_paths,
-                     const std::string& fname, size_t bytes_begin,
-                     size_t bytes_end) {
-                    p_local_file_paths->push_back(
-                        {fs::path(fname), bytes_begin, bytes_end});
-                  },
-                  p_my_file_paths,
-                  (std::string)std::get<0>(remaining_files.back()),
-                  cur_position, std::get<2>(remaining_files.back()));
-              remaining_budget -= file_remaining;
-              remaining_files.pop_back();
-            }
-          }
-        }
-      }
-    }
-
-    // First rank on every node checks its local files
-    if (m_comm.layout().local_id() == 0) {
-      std::vector<std::tuple<fs::path, size_t, size_t>> remaining_files;
-      size_t                                            total_size{0};
-      for (size_t i = 0; i < m_paths.size(); ++i) {
-        if (m_paths[i].second == accessibility_tag::local) {
-          size_t fsize = fs::file_size(m_paths[i].first);
-          total_size += fsize;
-          remaining_files.push_back(
-              std::make_tuple(m_paths[i].first, size_t(0), fsize));
-        }
-      }
-
-      if (total_size > 0) {
-        size_t bytes_per_rank =
-            std::max((total_size / m_comm.layout().local_size()) + 1,
-                     size_t(8 * 1024 * 1024));
-        for (int rank : m_comm.layout().local_ranks()) {
-          size_t remaining_budget = bytes_per_rank;
-          while (remaining_budget > 0 && !remaining_files.empty()) {
-            size_t file_remaining = std::get<2>(remaining_files.back()) -
-                                    std::get<1>(remaining_files.back());
-            size_t& cur_position = std::get<1>(remaining_files.back());
-            if (file_remaining > remaining_budget) {
-              m_comm.async(
-                  rank,
-                  [](ygm::ygm_ptr<
-                         std::vector<std::tuple<fs::path, size_t, size_t>>>
-                                        p_local_file_paths,
-                     const std::string& fname, size_t bytes_begin,
-                     size_t bytes_end) {
-                    p_local_file_paths->push_back(
-                        {fs::path(fname), bytes_begin, bytes_end});
-                  },
-                  p_my_file_paths,
-                  (std::string)std::get<0>(remaining_files.back()),
-                  cur_position, cur_position + remaining_budget);
-              cur_position += remaining_budget;
-              remaining_budget = 0;
-            } else if (file_remaining <= remaining_budget) {
-              m_comm.async(
-                  rank,
-                  [](ygm::ygm_ptr<
-                         std::vector<std::tuple<fs::path, size_t, size_t>>>
-                                        p_local_file_paths,
-                     const std::string& fname, size_t bytes_begin,
-                     size_t bytes_end) {
-                    p_local_file_paths->push_back(
-                        {fs::path(fname), bytes_begin, bytes_end});
-                  },
-                  p_my_file_paths,
-                  (std::string)std::get<0>(remaining_files.back()),
-                  cur_position, std::get<2>(remaining_files.back()));
-              remaining_budget -= file_remaining;
-              remaining_files.pop_back();
-            }
-          }
-        }
-      }
-    }
-    m_comm.barrier();
-  }
-
-  /**
-   * @brief Checks if file is readable
-   *
-   * @param p Path to file
-   * @return true
-   * @return false
-   */
-  bool is_file_good(const fs::path& p) {
-    std::ifstream ifs(p);
-    bool          good = ifs.good();
-    if (!good) {
-      m_comm.cout("WARNING: unable to open: ", p);
-    }
-    return good;
-  }
-
-  mutable std::vector<std::tuple<fs::path, size_t, size_t>> m_local_files;
-  ygm::comm&                                                m_comm;
-  std::vector<std::pair<fs::path, accessibility_tag>>       m_paths;
-  bool                                                      m_skip_first_line;
+  ygm::comm& m_comm;
+  file_list  m_file_list;
+  bool       m_skip_first_line{false};
 };
 
 }  // namespace ygm::io

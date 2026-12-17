@@ -205,10 +205,14 @@ endfunction()
 # Link Arrow and Parquet to the target
 # This function must be called after a function that sets up required variables
 # e.g., install_arrow_parquet().
+# When both packages are available, define BUILD_ARROW and BUILD_PARQUET for
+# the target and its consumers, matching the PUBLIC library linkage below.
+# No feature definitions are added if package discovery failed.
 function(link_arrow_parquet target)
     if (Arrow_FOUND AND Parquet_FOUND)
         target_link_libraries(${target} PUBLIC
                 Arrow::arrow_shared Parquet::parquet_shared)
+        target_compile_definitions(${target} PUBLIC BUILD_ARROW BUILD_PARQUET)
     else ()
         message(WARNING "Arrow or Parquet not found. Not linking Arrow or Parquet.")
     endif ()
