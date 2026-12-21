@@ -1,14 +1,20 @@
-// Copyright 2019-2025 Lawrence Livermore National Security, LLC and other YGM
+// Copyright 2019-2026 Lawrence Livermore National Security, LLC and other YGM
 // Project Developers. See the top-level COPYRIGHT file for details.
 //
 // SPDX-License-Identifier: MIT
 
 #pragma once
+
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid.hpp>
+#include <boost/uuid/uuid_io.hpp>
+
 #include <ygm/detail/collective.hpp>
 #include <ygm/detail/lambda_compliance.hpp>
 #include <ygm/detail/meta/functional.hpp>
 #include <ygm/detail/ygm_cereal_archive.hpp>
 #include <ygm/detail/ygm_ptr.hpp>
+#include <ygm/detail/ygm_uuids.hpp>
 #include <ygm/version.hpp>
 
 namespace ygm {
@@ -17,6 +23,8 @@ struct comm::header_t {
   uint32_t message_size;
   int32_t  dest;
 };
+
+enum YGMTag : int { buffer_content, large_buffer_size };
 
 /**
  * @brief YGM communicator constructor
@@ -69,11 +77,21 @@ inline comm::comm(MPI_Comm mcomm)
  * send buffers, and posts initial receives.
  */
 inline void comm::comm_setup(MPI_Comm c) {
+  if (rank0()) {
+    boost::uuids::random_generator gen;
+    m_uuid = boost::uuids::to_string(gen());
+  }
+  int uuid_len = static_cast<int>(m_uuid.size());
+  MPI_Bcast(&uuid_len, 1, MPI_INT, 0, c);
+  m_uuid.resize(static_cast<size_t>(uuid_len));
+  MPI_Bcast(m_uuid.data(), uuid_len, MPI_CHAR, 0, c);
+
   m_logger.set_path(config.default_log_path + std::to_string(rank()));
   m_logger.set_log_level(config.default_log_level);
   m_logger.log(log_level::info, "Setting up ygm::comm");
 
   YGM_ASSERT_MPI(MPI_Comm_dup(c, &m_comm_async));
+  YGM_ASSERT_MPI(MPI_Comm_dup(c, &m_comm_async_large_buffer));
   YGM_ASSERT_MPI(MPI_Comm_dup(c, &m_comm_barrier));
   YGM_ASSERT_MPI(MPI_Comm_dup(c, &m_comm_other));
 
@@ -84,8 +102,8 @@ inline void comm::comm_setup(MPI_Comm c) {
   }
 
   for (size_t i = 0; i < config.num_irecvs; ++i) {
-    std::shared_ptr<ygm::detail::byte_vector> recv_buffer{
-        new ygm::detail::byte_vector(config.irecv_size)};
+    std::shared_ptr<ygm::detail::byte_vector> recv_buffer =
+        allocate_recv_buffer(config.irecv_size);
     post_new_irecv(recv_buffer);
   }
 
@@ -93,6 +111,27 @@ inline void comm::comm_setup(MPI_Comm c) {
     if (rank0()) m_tracer.create_directory();
     cf_barrier();
     m_tracer.open_file();
+  }
+
+  if (config.stats_shm) {
+#ifdef __APPLE__
+    std::string uuid_identifier =
+        m_uuid.substr(0, 8) + "_" + std::to_string(rank());
+#endif
+
+#ifdef __linux__
+    std::string uuid_identifier = m_uuid + "_" + std::to_string(rank());
+#endif
+
+    // Add to set of tracked UUID_rank pairs while blocking signals.
+    sigset_t newset, oldset;
+    sigfillset(&newset);
+    sigprocmask(SIG_BLOCK, &newset, &oldset);
+    ygm::detail::live_comm_uuids.insert(uuid_identifier);
+    sigprocmask(SIG_SETMASK, &oldset, NULL);
+
+    m_stats.open_comm_stats_shm(rank(), size(), m_layout.local_size(),
+                                uuid_identifier);
   }
 }
 
@@ -159,19 +198,41 @@ inline void comm::stats_reset() { m_stats.reset(); }
 inline void comm::stats_print(const std::string &name, std::ostream &os) {
   std::stringstream sstr;
   sstr << "============== STATS =================\n"
-       << "NAME                     = " << name << "\n"
-       << "TIME                     = " << m_stats.get_elapsed_time() << "\n"
-       << "GLOBAL_ASYNC_COUNT       = "
+       << "NAME                        = " << name << "\n"
+       << "TIME                        = " << m_stats.get_elapsed_time() << "\n"
+       << "GLOBAL_ASYNC_COUNT          = "
        << ::ygm::sum(m_stats.get_async_count(), *this) << "\n"
-       << "GLOBAL_ISEND_COUNT       = "
+       << "GLOBAL_ISEND_COUNT          = "
        << ::ygm::sum(m_stats.get_isend_count(), *this) << "\n"
-       << "GLOBAL_ISEND_BYTES       = "
+       << "GLOBAL_ISEND_BYTES          = "
        << ::ygm::sum(m_stats.get_isend_bytes(), *this) << "\n"
-       << "MAX_WAITSOME_ISEND_IRECV = "
+       << "MAX_ISEND_COUNT             = "
+       << ::ygm::max(m_stats.get_isend_count(), *this) << "\n"
+       << "MAX_ISEND_BYTES             = "
+       << ::ygm::max(m_stats.get_isend_bytes(), *this) << "\n"
+       << "MAX_IRECV_COUNT             = "
+       << ::ygm::max(m_stats.get_irecv_count(), *this) << "\n"
+       << "MAX_IRECV_BYTES             = "
+       << ::ygm::max(m_stats.get_irecv_bytes(), *this) << "\n"
+       << "MAX_LRG_BFR_SEND_COUNT      = "
+       << ::ygm::max(m_stats.get_large_buffer_send_count(), *this) << "\n"
+       << "MAX_LRG_BFR_RECV_COUNT      = "
+       << ::ygm::max(m_stats.get_large_buffer_recv_count(), *this) << "\n"
+       << "MAX_SEND_BUFFER_ALLOCATIONS = "
+       << ::ygm::max(m_stats.get_send_buffer_allocation_count(), *this) << "\n"
+       << "MAX_RECV_BUFFER_ALLOCATIONS = "
+       << ::ygm::max(m_stats.get_recv_buffer_allocation_count(), *this) << "\n"
+       << "MAX_WAITSOME_ISEND_IRECV    = "
        << ::ygm::max(m_stats.get_waitsome_isend_irecv_time(), *this) << "\n"
-       << "MAX_WAITSOME_IALLREDUCE  = "
+       << "MAX_WAITSOME_IALLREDUCE     = "
        << ::ygm::max(m_stats.get_waitsome_iallreduce_time(), *this) << "\n"
-       << "COUNT_IALLREDUCE         = " << m_stats.get_iallreduce_count()
+       << "MAX_ISEND_TEST_COUNT        = "
+       << ::ygm::max(m_stats.get_isend_test_count(), *this) << "\n"
+       << "MAX_IRECV_TEST_COUNT        = "
+       << ::ygm::max(m_stats.get_irecv_test_count(), *this) << "\n"
+       << "COUNT_BARRIER               = " << m_stats.get_barrier_count()
+       << "\n"
+       << "COUNT_IALLREDUCE            = " << m_stats.get_iallreduce_count()
        << "\n"
        << "======================================";
 
@@ -206,6 +267,7 @@ inline comm::~comm() {
   }
   YGM_ASSERT_RELEASE(MPI_Barrier(m_comm_async) == MPI_SUCCESS);
   YGM_ASSERT_RELEASE(MPI_Comm_free(&m_comm_async) == MPI_SUCCESS);
+  YGM_ASSERT_RELEASE(MPI_Comm_free(&m_comm_async_large_buffer) == MPI_SUCCESS);
   YGM_ASSERT_RELEASE(MPI_Comm_free(&m_comm_barrier) == MPI_SUCCESS);
   YGM_ASSERT_RELEASE(MPI_Comm_free(&m_comm_other) == MPI_SUCCESS);
 
@@ -249,12 +311,12 @@ inline void comm::async(int dest, AsyncFunction &&fn, const SendArgs &...args) {
   if (m_vec_send_buffers[next_dest].empty()) {
     if (local) {
       m_send_local_dest_queue.push_back(next_dest);
-      m_vec_send_buffers[next_dest].reserve(config.local_buffer_size /
-                                            m_layout.local_size());
+      m_vec_send_buffers[next_dest].reserve(std::max<size_t>(
+          config.local_buffer_size / m_layout.local_size(), 1));
     } else {
       m_send_remote_dest_queue.push_back(next_dest);
-      m_vec_send_buffers[next_dest].reserve(config.remote_buffer_size /
-                                            m_layout.node_size());
+      m_vec_send_buffers[next_dest].reserve(std::max<size_t>(
+          config.remote_buffer_size / m_layout.node_size(), 1));
     }
   }
 
@@ -411,6 +473,7 @@ inline void comm::async_barrier() {
  * messages before any rank is able to return from the barrier() call.
  */
 inline void comm::barrier() {
+  m_stats.barrier();
   if (m_trace_ygm || m_trace_mpi) {
     m_tracer.trace_barrier_begin(m_tracer.get_next_message_id(), m_send_count,
                                  m_recv_count, m_pending_isend_bytes,
@@ -476,7 +539,8 @@ inline void comm::cf_barrier() const {
 
 template <typename T>
 inline ygm_ptr<T> comm::make_ygm_ptr(T &t) {
-  ygm_ptr<T> to_return(&t);
+  size_t     idx = ygm::max(ygm_ptr<T>::next_index(), *this);
+  ygm_ptr<T> to_return(&t, idx);
   to_return.check(*this);
   return to_return;
 }
@@ -567,15 +631,15 @@ inline T comm::all_reduce(const T &in, MergeFunction merge) const {
 template <typename T>
 inline void comm::mpi_send(const T &data, int dest, int tag,
                            MPI_Comm comm) const {
-  ygm::detail::byte_vector packed;
-  cereal::YGMOutputArchive oarchive(packed);
+  std::shared_ptr<ygm::detail::byte_vector> packed = allocate_send_buffer(0);
+  cereal::YGMOutputArchive                  oarchive(*packed);
   oarchive(data);
-  size_t packed_size = packed.size();
+  size_t packed_size = packed->size();
   YGM_ASSERT_RELEASE(packed_size < 1024 * 1024 * 1024);
   YGM_ASSERT_MPI(MPI_Send(&packed_size, 1, detail::mpi_typeof(packed_size),
                           dest, tag, comm));
   YGM_ASSERT_MPI(
-      MPI_Send(packed.data(), packed_size, MPI_BYTE, dest, tag, comm));
+      MPI_Send(packed->data(), packed_size, MPI_BYTE, dest, tag, comm));
 }
 
 /**
@@ -614,21 +678,21 @@ inline T comm::mpi_recv(int source, int tag, MPI_Comm comm) const {
  */
 template <typename T>
 inline T comm::mpi_bcast(const T &to_bcast, int root, MPI_Comm comm) const {
-  ygm::detail::byte_vector packed;
-  cereal::YGMOutputArchive oarchive(packed);
+  std::shared_ptr<ygm::detail::byte_vector> packed = allocate_send_buffer(0);
+  cereal::YGMOutputArchive                  oarchive(*packed);
   if (rank() == root) {
     oarchive(to_bcast);
   }
-  size_t packed_size = packed.size();
+  size_t packed_size = packed->size();
   YGM_ASSERT_RELEASE(packed_size < 1024 * 1024 * 1024);
   YGM_ASSERT_MPI(
       MPI_Bcast(&packed_size, 1, detail::mpi_typeof(packed_size), root, comm));
   if (rank() != root) {
-    packed.resize(packed_size);
+    packed->resize(packed_size);
   }
-  YGM_ASSERT_MPI(MPI_Bcast(packed.data(), packed_size, MPI_BYTE, root, comm));
+  YGM_ASSERT_MPI(MPI_Bcast(packed->data(), packed_size, MPI_BYTE, root, comm));
 
-  cereal::YGMInputArchive iarchive(packed.data(), packed.size());
+  cereal::YGMInputArchive iarchive(packed->data(), packed->size());
   T                       to_return;
   iarchive(to_return);
   return to_return;
@@ -817,9 +881,8 @@ inline std::pair<uint64_t, uint64_t> comm::barrier_reduce_counts() {
       } else {
         mpi_irecv_request req_buffer = m_recv_queue.front();
         m_recv_queue.pop_front();
-        int buffer_size{0};
-        YGM_ASSERT_MPI(MPI_Get_count(&twin_status[i], MPI_BYTE, &buffer_size));
-        m_stats.irecv(twin_status[i].MPI_SOURCE, buffer_size);
+
+        int buffer_size = prepare_receive_data(req_buffer, twin_status[i]);
 
         handle_next_receive(req_buffer.buffer, buffer_size,
                             twin_status[i].MPI_SOURCE);
@@ -839,6 +902,7 @@ inline void comm::flush_send_buffer(int dest) {
   static size_t counter = 0;
   if (m_vec_send_buffers[dest].size() > 0) {
     check_completed_sends();
+
     mpi_isend_request request;
 
     if (m_trace_mpi) {
@@ -848,26 +912,54 @@ inline void comm::flush_send_buffer(int dest) {
     }
 
     if (m_free_send_buffers.empty()) {
-      request.buffer = std::make_shared<ygm::detail::byte_vector>();
+      request.buffer = allocate_send_buffer(0);
     } else {
       request.buffer = m_free_send_buffers.back();
       m_free_send_buffers.pop_back();
     }
     request.buffer->swap(m_vec_send_buffers[dest]);
-    if (config.freq_issend > 0 && counter++ % config.freq_issend == 0) {
+
+    MPI_Comm comm_send = m_comm_async;
+
+    // Need to send message bundle size before message when size becomes too
+    // large
+    if (request.buffer->size() > config.irecv_size) {
+      log(log_level::debug, "MPI_Isend message size " +
+                                std::to_string(request.buffer->size()) +
+                                " to rank " + std::to_string(dest));
+
+      // Creating a temporary MPI_Request that is not going to be checked for
+      // completion. We are guaranteeing the buffer containing only the size of
+      // the message bundle is not invalid when MPI sends the message by using a
+      // reference to the internal size of the byte_vector for the message
+      // bundle that will be sent below. NOTE: This behavior relies on ordering
+      // of MPI sends to guarantee the send of the message bundle completes
+      // after the send containing just the size.
+      MPI_Request tmp_req;
+      YGM_ASSERT_MPI(
+          MPI_Isend(&(request.buffer->size_ref()), 1, MPI_UNSIGNED_LONG_LONG,
+                    dest, YGMTag::large_buffer_size, m_comm_async, &tmp_req));
+      YGM_ASSERT_MPI(MPI_Request_free(&tmp_req));
+
+      m_stats.large_buffer_send(dest);
+
+      comm_send = m_comm_async_large_buffer;
+    }
+
+    if (config.freq_issend > 0 && ++counter % config.freq_issend == 0) {
       log(log_level::debug, "MPI_Issend " +
                                 std::to_string(request.buffer->size()) +
                                 " bytes to rank " + std::to_string(dest));
       YGM_ASSERT_MPI(MPI_Issend(request.buffer->data(), request.buffer->size(),
-                                MPI_BYTE, dest, 0, m_comm_async,
-                                &(request.request)));
+                                MPI_BYTE, dest, YGMTag::buffer_content,
+                                comm_send, &(request.request)));
     } else {
       log(log_level::debug, "MPI_Isend " +
                                 std::to_string(request.buffer->size()) +
                                 " bytes to rank " + std::to_string(dest));
       YGM_ASSERT_MPI(MPI_Isend(request.buffer->data(), request.buffer->size(),
-                               MPI_BYTE, dest, 0, m_comm_async,
-                               &(request.request)));
+                               MPI_BYTE, dest, YGMTag::buffer_content,
+                               comm_send, &(request.request)));
     }
     m_stats.isend(dest, request.buffer->size());
 
@@ -1058,6 +1150,38 @@ inline void comm::flush_to_capacity() {
     YGM_ASSERT_DEBUG(!m_send_remote_dest_queue.empty());
     flush_next_send(m_send_remote_dest_queue);
   }
+}
+
+/**
+ * @brief Allocates buffer space for a new send buffer
+ *
+ * @param buffer_size Size of buffer to allocate
+ *
+ * @return Returns a send buffer (relies on copy elision to avoid copies)
+ */
+inline std::shared_ptr<ygm::detail::byte_vector> comm::allocate_send_buffer(
+    const size_t buffer_size) const {
+  m_logger.log(log_level::debug, "Allocating send buffer of size " +
+                                     std::to_string(buffer_size) + " bytes");
+  m_stats.allocate_send_buffer();
+  return std::shared_ptr<ygm::detail::byte_vector>(
+      new ygm::detail::byte_vector(buffer_size));
+}
+
+/**
+ * @brief Allocates buffer space for a new receive buffer
+ *
+ * @param buffer_size Size of buffer to allocate
+ *
+ * @return Returns a receive buffer (relies on copy elision to avoid copies)
+ */
+inline std::shared_ptr<ygm::detail::byte_vector> comm::allocate_recv_buffer(
+    const size_t buffer_size) const {
+  m_logger.log(log_level::debug, "Allocating recv buffer of size " +
+                                     std::to_string(buffer_size) + " bytes");
+  m_stats.allocate_recv_buffer();
+  return std::shared_ptr<ygm::detail::byte_vector>(
+      new ygm::detail::byte_vector(buffer_size));
 }
 
 /**
@@ -1354,6 +1478,39 @@ inline void comm::queue_message_bytes(const ygm::detail::byte_vector &packed,
 }
 
 /**
+ * @brief Prepare receive buffer for processing after a receive has completed
+ *
+ * @tparam
+ * @param req_buffer mpi_irecv_request object for current receive
+ * @param status MPI_Status associated to current receive
+ * @return Size of received data buffer
+ */
+inline int comm::prepare_receive_data(mpi_irecv_request &req_buffer,
+                                      MPI_Status        &status) {
+  int buffer_size{0};
+
+  if (status.MPI_TAG == YGMTag::buffer_content) {
+    YGM_ASSERT_MPI(MPI_Get_count(&status, MPI_BYTE, &buffer_size));
+  } else if (status.MPI_TAG == YGMTag::large_buffer_size) {
+    memcpy(&buffer_size, req_buffer.buffer.get()->data(), sizeof(int));
+    req_buffer.buffer.get()->resize(buffer_size);
+    YGM_ASSERT_MPI(MPI_Recv(req_buffer.buffer.get()->data(), buffer_size,
+                            MPI_BYTE, status.MPI_SOURCE, YGMTag::buffer_content,
+                            m_comm_async_large_buffer, &status));
+
+    m_stats.large_buffer_recv(status.MPI_SOURCE);
+
+  } else {
+    cerr() << "Unknown tag received" << status.MPI_TAG << std::endl;
+    exit(1);
+  }
+
+  m_stats.irecv(status.MPI_SOURCE, buffer_size);
+
+  return buffer_size;
+}
+
+/**
  * @brief Deserializes and processes messages in a buffer of received messages
  *
  * @param buffer Shared pointer to buffer of received messages
@@ -1424,6 +1581,7 @@ inline void comm::handle_next_receive(
       m_stats.rpc_execute();
     }
   }
+  buffer->resize(config.irecv_size);
   post_new_irecv(buffer);
   flush_to_capacity();
 }
@@ -1467,9 +1625,8 @@ inline bool comm::process_receive_queue() {
         received_to_return           = true;
         mpi_irecv_request req_buffer = m_recv_queue.front();
         m_recv_queue.pop_front();
-        int buffer_size{0};
-        YGM_ASSERT_MPI(MPI_Get_count(&twin_status[i], MPI_BYTE, &buffer_size));
-        m_stats.irecv(twin_status[i].MPI_SOURCE, buffer_size);
+
+        int buffer_size = prepare_receive_data(req_buffer, twin_status[i]);
 
         handle_next_receive(req_buffer.buffer, buffer_size,
                             twin_status[i].MPI_SOURCE);
@@ -1503,9 +1660,8 @@ inline bool comm::local_process_incoming() {
       received_to_return           = true;
       mpi_irecv_request req_buffer = m_recv_queue.front();
       m_recv_queue.pop_front();
-      int buffer_size{0};
-      YGM_ASSERT_MPI(MPI_Get_count(&status, MPI_BYTE, &buffer_size));
-      m_stats.irecv(status.MPI_SOURCE, buffer_size);
+
+      int buffer_size = prepare_receive_data(req_buffer, status);
 
       handle_next_receive(req_buffer.buffer, buffer_size, status.MPI_SOURCE);
     } else {

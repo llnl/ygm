@@ -74,18 +74,21 @@ class comm_environment {
     }
     switch (routing) {
       case routing_type::NONE:
-        local_buffer_size =
-            round_to_nearest_kb((float)total_buffer_size / nodes);
-        remote_buffer_size = total_buffer_size - local_buffer_size;
+        local_buffer_size = std::max<size_t>(
+            round_to_nearest_kb((float)total_buffer_size / nodes), 1);
+        remote_buffer_size =
+            std::max<size_t>(total_buffer_size - local_buffer_size, 1);
         break;
       case routing_type::NR:
-        local_buffer_size  = round_to_nearest_kb((float)total_buffer_size / 2);
+        local_buffer_size = std::max<size_t>(
+            round_to_nearest_kb((float)total_buffer_size / 2), 1);
         remote_buffer_size = local_buffer_size;
         break;
       case routing_type::NLNR:
-        local_buffer_size =
-            round_to_nearest_kb(2 * (float)total_buffer_size / 3);
-        remote_buffer_size = round_to_nearest_kb((float)total_buffer_size / 3);
+        local_buffer_size = std::max<size_t>(
+            round_to_nearest_kb(2 * (float)total_buffer_size / 3), 1);
+        remote_buffer_size = std::max<size_t>(
+            round_to_nearest_kb((float)total_buffer_size / 3), 1);
         break;
     }
     if (const char* cc = std::getenv("YGM_COMM_LOCAL_BUFFER_SIZE_KB")) {
@@ -129,6 +132,9 @@ class comm_environment {
     if (const char* cc = std::getenv("YGM_COMM_TRACE_PATH")) {
       trace_path = std::string(cc);
     }
+    if (const char* cc = std::getenv("YGM_COMM_STATS_SHM")) {
+      stats_shm = convert<bool>(cc);
+    }
     if (const char* cc = std::getenv("YGM_DEFAULT_LOG_PATH")) {
       default_log_path = std::string(cc);
     }
@@ -155,15 +161,17 @@ class comm_environment {
 
   void print(std::ostream& os = std::cout) const {
     os << "======== ENVIRONMENT SETTINGS ========\n"
-       << "YGM_COMM_LOCAL_BUFFER_SIZE_KB   = " << local_buffer_size / 1024
+       << "YGM_COMM_LOCAL_BUFFER_SIZE_KB      = " << local_buffer_size / 1024
        << "\n"
-       << "YGM_COMM_REMOTE_BUFFER_SIZE_KB  = " << remote_buffer_size / 1024
+       << "YGM_COMM_REMOTE_BUFFER_SIZE_KB     = " << remote_buffer_size / 1024
        << "\n"
-       << "YGM_COMM_NUM_IRECVS             = " << num_irecvs << "\n"
-       << "YGM_COMM_IRECVS_SIZE_KB         = " << irecv_size / 1024 << "\n"
-       << "YGM_COMM_NUM_ISENDS_WAIT        = " << num_isends_wait << "\n"
-       << "YGM_COMM_ISSEND_FREQ            = " << freq_issend << "\n"
-       << "YGM_COMM_ROUTING                = ";
+       << "YGM_COMM_NUM_IRECVS                = " << num_irecvs << "\n"
+       << "YGM_COMM_IRECVS_SIZE_KB            = " << irecv_size / 1024 << "\n"
+       << "YGM_COMM_NUM_ISENDS_WAIT           = " << num_isends_wait << "\n"
+       << "YGM_COMM_ISSEND_FREQ               = " << freq_issend << "\n"
+       << "YGM_COMM_SEND_BUFFER_FREE_LIST_LEN = " << send_buffer_free_list_len
+       << "\n"
+       << "YGM_COMM_ROUTING                   = ";
     switch (routing) {
       case routing_type::NONE:
         os << "NONE\n";
@@ -175,11 +183,12 @@ class comm_environment {
         os << "NLNR\n";
         break;
     }
-    os << "YGM_COMM_TRACE_YGM          = " << trace_ygm << "\n";
-    os << "YGM_COMM_TRACE_MPI          = " << trace_mpi << "\n";
-    os << "YGM_COMM_TRACE_PATH         = " << trace_path << "\n";
-    os << "YGM_DEFAULT_LOG_PATH             = " << default_log_path << "\n"
-       << "YGM_DEFAULT_LOG_LEVEL            = ";
+    os << "YGM_COMM_TRACE_YGM                 = " << trace_ygm << "\n";
+    os << "YGM_COMM_TRACE_MPI                 = " << trace_mpi << "\n";
+    os << "YGM_COMM_TRACE_PATH                = " << trace_path << "\n";
+    os << "YGM_COMM_STATS_SHM                 = " << stats_shm << "\n";
+    os << "YGM_DEFAULT_LOG_PATH               = " << default_log_path << "\n"
+       << "YGM_DEFAULT_LOG_LEVEL              = ";
     switch (default_log_level) {
       case log_level::off:
         os << "off\n";
@@ -209,7 +218,7 @@ class comm_environment {
   size_t local_buffer_size;
   size_t remote_buffer_size;
 
-  size_t irecv_size = 1024 * 1024 * 1024;
+  size_t irecv_size = 1024 * 1024;
   size_t num_irecvs = 8;
 
   size_t num_isends_wait           = 4;
@@ -226,6 +235,8 @@ class comm_environment {
   bool        trace_ygm  = false;
   bool        trace_mpi  = false;
   std::string trace_path = "trace/";
+
+  bool stats_shm = true;
 };
 
 }  // namespace detail

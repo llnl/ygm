@@ -7,6 +7,7 @@
 
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <ygm/container/container_traits.hpp>
+#include <ygm/container/detail/base_async_contains.hpp>
 #include <ygm/container/detail/base_async_erase.hpp>
 #include <ygm/container/detail/base_async_insert.hpp>
 #include <ygm/container/detail/base_async_insert_or_assign.hpp>
@@ -32,6 +33,8 @@ class map
       public detail::base_contains<map<Key, Value>, std::tuple<Key, Value>>,
       public detail::base_count<map<Key, Value>, std::tuple<Key, Value>>,
       public detail::base_async_reduce<map<Key, Value>, std::tuple<Key, Value>>,
+      public detail::base_async_contains<map<Key, Value>,
+                                         std::tuple<Key, Value>>,
       public detail::base_async_erase_key<map<Key, Value>,
                                           std::tuple<Key, Value>>,
       public detail::base_async_erase_key_value<map<Key, Value>,
@@ -66,7 +69,10 @@ class map
    * @param comm Communicator to use for communication
    */
   map(ygm::comm& comm)
-      : m_comm(comm), pthis(this), m_default_value(), partitioner(comm) {
+      : m_comm(comm),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
+        m_default_value(),
+        partitioner(comm) {
     m_comm.log(log_level::info, "Creating ygm::container::map");
     pthis.check(m_comm);
   }
@@ -79,7 +85,7 @@ class map
    */
   map(ygm::comm& comm, const mapped_type& default_value)
       : m_comm(comm),
-        pthis(this),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
         m_default_value(default_value),
         partitioner(comm) {
     m_comm.log(log_level::info, "Creating ygm::container::map");
@@ -94,7 +100,10 @@ class map
    * @details Initializer list is assumed to be replicated on all ranks.
    */
   map(ygm::comm& comm, std::initializer_list<std::pair<Key, Value>> l)
-      : m_comm(comm), pthis(this), m_default_value(), partitioner(comm) {
+      : m_comm(comm),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
+        m_default_value(),
+        partitioner(comm) {
     m_comm.log(log_level::info, "Creating ygm::container::map");
     pthis.check(m_comm);
     if (m_comm.rank0()) {
@@ -105,48 +114,25 @@ class map
   }
 
   /**
-   * @brief Construct map from existing STL container
+   * @brief Construct map from std::ranges::input_range of key-value pairs
    *
-   * @tparam T Existing container type
    * @param comm Communicator to use for communication
-   * @param cont STL container containing key-value pairs to put in map
+   * @param range Input range of key-value pairs to put in map
+   * @details Input range is assumed to be unique on all ranks.
    */
-  template <typename STLContainer>
-  map(ygm::comm& comm, const STLContainer& cont)
-    requires detail::STLContainer<STLContainer> &&
-                 std::convertible_to<typename STLContainer::value_type,
-                                     std::pair<Key, Value>>
-      : m_comm(comm), pthis(this), m_default_value(), partitioner(comm) {
+  map(ygm::comm& comm, std::ranges::input_range auto&& range)
+    requires std::convertible_to<
+                 std::ranges::range_reference_t<decltype(range)>,
+                 std::pair<Key, Value>>
+      : m_comm(comm),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
+        partitioner(comm) {
     m_comm.log(log_level::info, "Creating ygm::container::map");
     pthis.check(m_comm);
 
-    for (const std::pair<Key, Value>& i : cont) {
-      this->async_insert(i);
+    for (const std::pair<Key, Value>& kv : range) {
+      this->async_insert(kv);
     }
-    m_comm.barrier();
-  }
-
-  /**
-   * @brief Construct map from existing YGM container of key-value pairs
-   *
-   * @tparam T Existing container type
-   * @param comm Communicator to use for communication
-   * @param yc YGM container of key-value pairs to put in map.
-   * @details Requires input container `for_all_args` to be a single item that
-   * is itself a key-value pair.
-   */
-  template <typename YGMContainer>
-  map(ygm::comm& comm, const YGMContainer& yc)
-    requires detail::HasForAll<YGMContainer> &&
-                 detail::SingleItemTuple<typename YGMContainer::for_all_args>
-      : m_comm(comm), pthis(this), m_default_value(), partitioner(comm) {
-    m_comm.log(log_level::info, "Creating ygm::container::map");
-    pthis.check(m_comm);
-
-    yc.for_all([this](const std::pair<Key, Value>& value) {
-      this->async_insert(value);
-    });
-
     m_comm.barrier();
   }
 
@@ -157,7 +143,7 @@ class map
 
   map(const self_type& other)
       : m_comm(other.comm()),
-        pthis(this),
+        pthis(this, ygm::max(ptr_type::next_index(), other.comm())),
         m_local_map(other.m_local_map),
         m_default_value(other.m_default_value),
         partitioner(other.comm()) {
@@ -167,7 +153,7 @@ class map
 
   map(self_type&& other) noexcept
       : m_comm(other.comm()),
-        pthis(this),
+        pthis(this, ygm::max(ptr_type::next_index(), other.comm())),
         m_local_map(std::move(other.m_local_map)),
         m_default_value(other.m_default_value),
         partitioner(other.comm()) {
@@ -187,6 +173,19 @@ class map
     std::swap(m_local_map, other.m_local_map);
     std::swap(m_default_value, other.m_default_value);
     return *this;
+  }
+
+  /**
+   * @brief Check if two maps are equal
+   *
+   * @param other Map to compare with
+   * @return true if maps are equal, false otherwise
+   */
+  bool operator==(const self_type& other) const {
+    m_comm.barrier();
+    return m_local_map == other.m_local_map &&
+           m_default_value == other.m_default_value &&
+           partitioner == other.partitioner;
   }
 
   /**
@@ -296,7 +295,10 @@ class map
   /**
    * @brief Clear local storage
    */
-  void local_clear() { m_local_map.clear(); }
+  void local_clear() {
+    m_local_map.clear();
+    local_container_type().swap(m_local_map);
+  }
 
   /**
    * @brief Update a locally stored element by performing a binary operation
@@ -430,16 +432,20 @@ class map
    * @param keys Keys local rank wants to collect values for
    * @return `std::map` of provided keys and their values
    */
-  template <typename STLKeyContainer>
-  std::map<key_type, mapped_type> gather_keys(const STLKeyContainer& keys) {
-    std::map<key_type, mapped_type>         to_return;
-    static std::map<key_type, mapped_type>& sto_return = to_return;
+  template <typename ReturnMap = std::map<key_type, mapped_type>>
+    requires requires(ReturnMap s, key_type k, mapped_type v) {
+      s.insert({k, v});
+    }
+  ReturnMap gather_keys(std::ranges::input_range auto&& range) {
+    ReturnMap         to_return;
+    static ReturnMap* sto_return;
+    sto_return = &to_return;
 
     auto fetcher = [](auto pcomm, int from, const key_type& key, auto pmap) {
       auto returner = [](const key_type&                 key,
                          const std::vector<mapped_type>& values) {
         for (const auto& v : values) {
-          sto_return.insert(std::make_pair(key, v));
+          sto_return->insert(std::make_pair(key, v));
         }
       };
       auto values = pmap->local_get(key);
@@ -447,7 +453,7 @@ class map
     };
 
     m_comm.barrier();
-    for (const auto& key : keys) {
+    for (const auto& key : range) {
       int o = partitioner.owner(key);
       m_comm.async(o, fetcher, m_comm.rank(), key, pthis);
     }
@@ -605,10 +611,10 @@ class map
   void local_swap(self_type& other) { m_local_map.swap(other.m_local_map); }
 
  private:
-  ygm::comm&                       m_comm;
-  typename ygm::ygm_ptr<self_type> pthis;
-  local_container_type             m_local_map;
-  mapped_type                      m_default_value;
+  ygm::comm&           m_comm;
+  ptr_type             pthis;
+  local_container_type m_local_map;
+  mapped_type          m_default_value;
 
  public:
   detail::hash_partitioner<detail::hash<key_type>> partitioner;

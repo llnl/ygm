@@ -21,7 +21,7 @@ endif ()
 # ---------------------------------------------------------------------------- #
 project(
     ygm
-    VERSION 0.9
+    VERSION 0.10
     DESCRIPTION "HPC Communication Library"
     LANGUAGES CXX
 )
@@ -32,6 +32,7 @@ project(
 option(YGM_BUILD_TESTS "Build tests" OFF)
 option(YGM_BUILD_DOCS "Adds targets for generating Doxygen and Sphinx documentation" OFF)
 option(YGM_DOCS_ONLY "Run Cmake for only generating documentation (i.e. for Read the Docs)" OFF)
+option(YGM_FIND_PARQUET_IN_SYSTEM "Find Arrow Parquet installed in the system." OFF)
 option(YGM_INSTALL_PARQUET "Installs Arrow Parquet." OFF)
 set(YGM_PYTHON_VENV_ROOT CACHE PATH "Path to a Python virtual environment root. If set, YGM will use this virtual environment for Python dependencies.")
 option(YGM_DONT_USE_MREMAP "Do not try using mremap for managing memory." OFF)
@@ -108,7 +109,7 @@ if (NOT boost_POPULATED)
         Boost
         URL ${BOOST_FETCH_URL}
     )
-    set(BOOST_INCLUDE_LIBRARIES json unordered container static_string)
+    set(BOOST_INCLUDE_LIBRARIES json unordered container static_string uuid)
     FetchContent_MakeAvailable(Boost)
 endif ()
 
@@ -129,6 +130,13 @@ endif ()
 # Arrow
 #
 include(FindArrowParquet)
+if (YGM_FIND_PARQUET_IN_SYSTEM)
+    if (YGM_INSTALL_PARQUET)
+        message(INFO "Both YGM_FIND_PARQUET_IN_SYSTEM and YGM_INSTALL_PARQUET are also ON. System-wide Arrow Parquet is used, if found.")
+    endif()
+    find_arrow_parquet_config()
+endif ()
+
 if (YGM_INSTALL_PARQUET)
     install_arrow_parquet()
 endif ()
@@ -146,7 +154,7 @@ target_include_directories(
 target_link_libraries(
     ygm
     PUBLIC
-    INTERFACE MPI::MPI_CXX Threads::Threads cereal spdlog_header_only Boost::container Boost::unordered Boost::static_string Boost::json
+    INTERFACE MPI::MPI_CXX Threads::Threads cereal spdlog_header_only Boost::container Boost::unordered Boost::static_string Boost::json Boost::uuid
 )
 
 if (YGM_DONT_USE_MREMAP)
@@ -165,7 +173,8 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_libraries(ygm INTERFACE stdc++fs)
 endif()
 
-if (YGM_BUILD_TESTS)
+set(ENV_YGM_BUILD_TESTS "$ENV{YGM_BUILD_TESTS}")
+if (YGM_BUILD_TESTS OR ENV_YGM_BUILD_TESTS)
     option(TEST_WITH_SLURM "Run tests with Slurm" OFF)
     enable_testing()
     add_subdirectory(test)

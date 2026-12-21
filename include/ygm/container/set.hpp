@@ -44,6 +44,7 @@ class set
   using size_type      = size_t;
   using for_all_args   = std::tuple<Value>;
   using container_type = ygm::container::set_tag;
+  using ptr_type       = typename ygm::ygm_ptr<self_type>;
   using iterator       = typename local_container_type::iterator;
   using const_iterator = typename local_container_type::const_iterator;
 
@@ -58,69 +59,52 @@ class set
    */
   set(ygm::comm &comm)
       : m_comm(comm),
-        pthis(this),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
         partitioner(comm, detail::hash<value_type>()) {
     m_comm.log(log_level::info, "Creating ygm::container::set");
     pthis.check(m_comm);
   }
 
   /**
-   * @brief Set constructor from std::initializer_list of sets
+   * @brief Construct set from std::initializer_list of values
    *
    * @param comm Communicator to use for communication
    * @param l Initializer list of values to put in set
    * @details Initializer list is assumed to be replicated on all ranks.
    */
   set(ygm::comm &comm, std::initializer_list<Value> l)
-      : m_comm(comm), pthis(this), partitioner(comm) {
+      : m_comm(comm),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
+        partitioner(comm) {
     m_comm.log(log_level::info, "Creating ygm::container::set");
     pthis.check(m_comm);
     if (m_comm.rank0()) {
-      for (const Value &i : l) {
-        this->async_insert(i);
+      for (const Value &v : l) {
+        this->async_insert(v);
       }
     }
     m_comm.barrier();
   }
 
   /**
-   * @brief Construct set from existing STL container
+   * @brief Construct set from std::ranges::input_range of values
    *
-   * @tparam T Existing container type
    * @param comm Communicator to use for communication
-   * @param cont STL container containing values to put in set
+   * @param range Input range of values to put in set
+   * @details Input range is assumed to be unique on all ranks.
    */
-  template <typename STLContainer>
-  set(ygm::comm &comm, const STLContainer &cont)
-    requires detail::STLContainer<STLContainer> &&
-                 std::convertible_to<typename STLContainer::value_type, Value>
-      : m_comm(comm), pthis(this), partitioner(comm) {
+  set(ygm::comm &comm, std::ranges::input_range auto &&range)
+    requires std::convertible_to<
+                 std::ranges::range_reference_t<decltype(range)>, Value>
+      : m_comm(comm),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
+        partitioner(comm) {
     m_comm.log(log_level::info, "Creating ygm::container::set");
     pthis.check(m_comm);
 
-    for (const Value &i : cont) {
-      this->async_insert(i);
+    for (const Value &v : range) {
+      this->async_insert(v);
     }
-    m_comm.barrier();
-  }
-
-  /**
-   * @brief Construct set from existing YGM container of values
-   *
-   * @tparam T Existing container type
-   * @param comm Communicator to use for communication
-   * @param yc YGM container of values to put in set.
-   */
-  template <typename YGMContainer>
-  set(ygm::comm &comm, const YGMContainer &yc)
-    requires detail::HasForAll<YGMContainer> &&
-                 detail::SingleItemTuple<typename YGMContainer::for_all_args>
-      : m_comm(comm), pthis(this), partitioner(comm) {
-    m_comm.log(log_level::info, "Creating ygm::container::set");
-    pthis.check(m_comm);
-
-    yc.for_all([this](const Value &value) { this->async_insert(value); });
-
     m_comm.barrier();
   }
 
@@ -133,7 +117,7 @@ class set
 
   set(const self_type &other)
       : m_comm(other.comm()),
-        pthis(this),
+        pthis(this, ygm::max(ptr_type::next_index(), other.comm())),
         m_local_set(other.m_local_set),
         partitioner(other.comm()) {
     m_comm.log(log_level::info, "Creating ygm::container::set");
@@ -142,7 +126,7 @@ class set
 
   set(self_type &&other) noexcept
       : m_comm(other.comm()),
-        pthis(this),
+        pthis(this, ygm::max(ptr_type::next_index(), other.comm())),
         m_local_set(std::move(other.m_local_set)),
         partitioner(other.partitioner) {
     m_comm.log(log_level::info, "Creating ygm::container::set");
@@ -154,6 +138,17 @@ class set
   set &operator=(self_type &&other) noexcept {
     std::swap(m_local_set, other.m_local_set);
     return *this;
+  }
+
+  /**
+   * @brief Check if two sets are equal
+   *
+   * @param other Set to compare with
+   * @return true if sets are equal, false otherwise
+   */
+  bool operator==(const self_type &other) const {
+    m_comm.barrier();
+    return m_local_set == other.m_local_set && partitioner == other.partitioner;
   }
 
   /**
@@ -223,7 +218,10 @@ class set
   /**
    * @brief Clear local storage
    */
-  void local_clear() { m_local_set.clear(); }
+  void local_clear() {
+    m_local_set.clear();
+    local_container_type().swap(m_local_set);
+  }
 
   /**
    * @brief Count the number of times a value is found locally
@@ -282,10 +280,11 @@ class set
    * @param values Values local rank wants to look up in set
    * @return `std::set` of provided values that exist within the YGM set
    */
-  template <typename STLValueContainer>
-  std::set<value_type> gather_values(const STLValueContainer &values) {
-    std::set<value_type>         to_return;
-    static std::set<value_type> *sp_to_return;
+  template <typename ReturnSet = std::set<value_type>>
+    requires requires(ReturnSet s, value_type v) { s.insert(v); }
+  ReturnSet gather_values(std::ranges::input_range auto &&range) {
+    ReturnSet         to_return;
+    static ReturnSet *sp_to_return;
     sp_to_return = &to_return;
 
     auto fetcher = [](auto pset, bool exists, const value_type &val, int from) {
@@ -297,7 +296,7 @@ class set
     };
 
     m_comm.barrier();
-    for (const auto &val : values) {
+    for (const auto &val : range) {
       async_contains(val, fetcher, m_comm.rank());
     }
     m_comm.barrier();
@@ -330,9 +329,9 @@ class set
   void local_swap(self_type &other) { m_local_set.swap(other.m_local_set); }
 
  private:
-  ygm::comm                       &m_comm;
-  typename ygm::ygm_ptr<self_type> pthis;
-  local_container_type             m_local_set;
+  ygm::comm           &m_comm;
+  ptr_type             pthis;
+  local_container_type m_local_set;
 
  public:
   detail::hash_partitioner<detail::hash<value_type>> partitioner;

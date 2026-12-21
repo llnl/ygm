@@ -18,30 +18,36 @@ namespace ygm::container {
 
 /**
  * @brief `ygm::container::map` that is specialized for counting occurrences of
- * items in a stream.
+ * items in a stream. Mapped type can be specified if size_t is not appropriate.
  *
  * @details Adds a local cache of objects to reduce sends of
- * frequently-occurring items
+ * frequently-occurring items.
  */
-template <typename Key>
+template <typename Key, typename CountValue = size_t>
+  requires std::integral<CountValue>
 class counting_set
-    : public detail::base_count<counting_set<Key>, std::tuple<Key, size_t>>,
-      public detail::base_contains<counting_set<Key>, std::tuple<Key, size_t>>,
-      public detail::base_misc<counting_set<Key>, std::tuple<Key, size_t>>,
-      public detail::base_iterators<counting_set<Key>>,
-      public detail::base_iteration_key_value<counting_set<Key>,
-                                              std::tuple<Key, size_t>> {
-  friend struct detail::base_misc<counting_set<Key>, std::tuple<Key, size_t>>;
+    : public detail::base_count<counting_set<Key, CountValue>,
+                                std::tuple<Key, CountValue>>,
+      public detail::base_contains<counting_set<Key, CountValue>,
+                                   std::tuple<Key, CountValue>>,
+      public detail::base_misc<counting_set<Key, CountValue>,
+                               std::tuple<Key, CountValue>>,
+      public detail::base_iterators<counting_set<Key, CountValue>>,
+      public detail::base_iteration_key_value<counting_set<Key, CountValue>,
+                                              std::tuple<Key, CountValue>> {
+  friend struct detail::base_misc<counting_set<Key, CountValue>,
+                                  std::tuple<Key, CountValue>>;
 
-  using internal_container_type = map<Key, size_t>;
+  using internal_container_type = map<Key, CountValue>;
 
  public:
-  using self_type      = counting_set<Key>;
-  using mapped_type    = size_t;
+  using self_type      = counting_set<Key, CountValue>;
+  using mapped_type    = CountValue;
   using key_type       = Key;
   using size_type      = size_t;
-  using for_all_args   = std::tuple<Key, size_t>;
+  using for_all_args   = std::tuple<Key, CountValue>;
   using container_type = ygm::container::counting_set_tag;
+  using ptr_type       = typename ygm::ygm_ptr<self_type>;
   using iterator       = typename internal_container_type::iterator;
   using const_iterator = typename internal_container_type::const_iterator;
 
@@ -53,7 +59,10 @@ class counting_set
    * @param comm Communicator to use for communication
    */
   counting_set(ygm::comm &comm)
-      : m_comm(comm), pthis(this), m_map(comm), partitioner(m_map.partitioner) {
+      : m_comm(comm),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
+        m_map(comm),
+        partitioner(m_map.partitioner) {
     m_comm.log(log_level::info, "Creating ygm::container::counting_set");
     pthis.check(m_comm);
     m_count_cache.resize(count_cache_size, {key_type(), -1});
@@ -69,7 +78,10 @@ class counting_set
    * @details Initializer list is assumed to be replicated on all ranks.
    */
   counting_set(ygm::comm &comm, std::initializer_list<Key> l)
-      : m_comm(comm), pthis(this), m_map(comm), partitioner(m_map.partitioner) {
+      : m_comm(comm),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
+        m_map(comm),
+        partitioner(m_map.partitioner) {
     m_comm.log(log_level::info, "Creating ygm::container::counting_set");
     pthis.check(m_comm);
     m_count_cache.resize(count_cache_size, {key_type(), -1});
@@ -82,43 +94,25 @@ class counting_set
   }
 
   /**
-   * @brief Construct counting_set by counting items in existing STL container
+   * @brief Construct counting_set from std::ranges::input_range of values
    *
-   * @tparam STLContainer Existing container type
    * @param comm Communicator to use for communication
-   * @param cont STL container containing values to count
+   * @param range Input range of values to put in counting_set
+   * @details Input range is assumed to be unique on all ranks.
    */
-  template <typename STLContainer>
-  counting_set(ygm::comm &comm, const STLContainer &cont)
-    requires detail::STLContainer<STLContainer> &&
-                 std::convertible_to<typename STLContainer::value_type, Key>
-      : m_comm(comm), pthis(this), m_map(comm), partitioner(comm) {
+  counting_set(ygm::comm &comm, std::ranges::input_range auto &&range)
+    requires std::convertible_to<
+                 std::ranges::range_reference_t<decltype(range)>, Key>
+      : m_comm(comm),
+        pthis(this, ygm::max(ptr_type::next_index(), comm)),
+        m_map(comm),
+        partitioner(m_map.partitioner) {
     m_comm.log(log_level::info, "Creating ygm::container::counting_set");
     pthis.check(m_comm);
     m_count_cache.resize(count_cache_size, {key_type(), -1});
-    for (const Key &i : cont) {
-      this->async_insert(i);
+    for (const Key &k : range) {
+      this->async_insert(k);
     }
-    m_comm.barrier();
-  }
-
-  /**
-   * @brief Construct counting_set by counting items in existing YGM container
-   *
-   * @tparam YGMContainer Existing container type
-   * @param comm Communicator to use for communication
-   * @param yc YGM container containing values to count
-   */
-  template <typename YGMContainer>
-  counting_set(ygm::comm &comm, const YGMContainer &yc)
-    requires detail::HasForAll<YGMContainer> &&
-                 detail::SingleItemTuple<typename YGMContainer::for_all_args>
-      : m_comm(comm), pthis(this), m_map(comm), partitioner(comm) {
-    m_comm.log(log_level::info, "Creating ygm::container::counting_set");
-    pthis.check(m_comm);
-    m_count_cache.resize(count_cache_size, {key_type(), -1});
-    yc.for_all([this](const Key &value) { this->async_insert(value); });
-
     m_comm.barrier();
   }
 
@@ -129,22 +123,34 @@ class counting_set
 
   counting_set(const self_type &other)
       : m_comm(other.comm()),
-        pthis(this),
+        pthis(this, ygm::max(ptr_type::next_index(), other.comm())),
         m_count_cache(other.m_count_cache),
         m_cache_empty(other.m_cache_empty),
-        m_map(other.m_map) {
+        m_map(other.m_map),
+        partitioner(other.partitioner) {
     m_comm.log(log_level::info, "Copying ygm::container::counting_set");
     pthis.check(m_comm);
+
+    if (not m_cache_empty) {
+      m_map.comm().register_pre_barrier_callback(
+          [this]() { this->count_cache_flush_all(); });
+    }
   }
 
   counting_set(self_type &&other)
       : m_comm(other.comm()),
-        pthis(this),
+        pthis(this, ygm::max(ptr_type::next_index(), other.comm())),
         m_count_cache(std::move(other.m_count_cache)),
         m_cache_empty(other.m_cache_empty),
-        m_map(std::move(other.m_map)) {
+        m_map(std::move(other.m_map)),
+        partitioner(other.partitioner) {
     m_comm.log(log_level::info, "Moving ygm::container::counting_set");
     pthis.check(m_comm);
+
+    if (not m_cache_empty) {
+      m_map.comm().register_pre_barrier_callback(
+          [this]() { this->count_cache_flush_all(); });
+    }
   }
 
   counting_set &operator=(const self_type &other) {
@@ -157,8 +163,20 @@ class counting_set
     m_comm.log(log_level::info,
                "Calling ygm::container::counting_set move assignment operator");
     std::swap(m_count_cache, other.m_count_cache);
-    m_map = std::move(other.m_map);
+    m_map       = std::move(other.m_map);
+    partitioner = m_map.partitioner;
     return *this;
+  }
+
+  /**
+   * @brief Check if two counting sets are equal
+   *
+   * @param other Counting set to compare with
+   * @return true if counting sets are equal, false otherwise
+   */
+  bool operator==(const self_type &other) const {
+    m_comm.barrier();
+    return m_map == other.m_map && partitioner == other.partitioner;
   }
 
   /**
@@ -220,7 +238,17 @@ class counting_set
    * @details Inserts item into local cache before sending count to remote
    * location
    */
-  void async_insert(const key_type &key) { cache_insert(key); }
+  void async_insert(const key_type &key) { cache_insert(key, 1); }
+
+  /**
+   * @brief Asynchronously insert an item for counting. Increases items count by value. 
+   *
+   * @param key Item to count
+   * @param amount Amount to increase key's count by.
+   * @details Inserts item into local cache before sending count to remote
+   * location
+   */
+  void async_insert(const key_type &key, mapped_type amount) { cache_insert(key, amount); }
 
   /**
    * @brief Execute a functor on every locally-held item and count
@@ -253,7 +281,7 @@ class counting_set
     clear_cache();
   }
 
-  using detail::base_misc<counting_set<Key>, for_all_args>::clear;
+  using detail::base_misc<counting_set<Key, CountValue>, for_all_args>::clear;
 
   /**
    * @brief Clear the global storage of the counting_set
@@ -305,32 +333,12 @@ class counting_set
    */
   mapped_type count_all() {
     mapped_type local_count{0};
-    local_for_all(
-        [&local_count]([[maybe_unused]]const auto &key, auto &value) { local_count += value; });
+    local_for_all([&local_count]([[maybe_unused]] const auto &key,
+                                 auto &value) { local_count += value; });
     return ::ygm::sum(local_count, m_map.comm());
   }
 
   // bool is_mine(const key_type &key) const { return m_map.is_mine(key); }
-
-  /**
-   * @brief Gather the k "largest" item-count pairs according to provided
-   * comparison function
-   *
-   * @tparam Compare Type of comparison operator
-   * @param k Number of item-count pairs to gather
-   * @param comp Comparison function for identifying elements to gather
-   * @return vector of largest item-count pairs
-   */
-  template <typename CompareFunction>
-  std::vector<std::pair<key_type, mapped_type>> topk(size_t          k,
-                                                     CompareFunction cfn) {
-    return m_map.topk(k, cfn);
-  }
-
-  // template <typename STLKeyContainer>
-  // std::map<key_type, mapped_type> all_gather(const STLKeyContainer &keys) {
-  //   return m_map.all_gather(keys);
-  // }
 
   /**
    * @brief Collective operation to look up item counts from each rank
@@ -385,34 +393,36 @@ class counting_set
   }
 
   /**
-   * @brief Insert key into local cache. If key already exists, increment count
+   * @brief Insert key into local cache. If key already exists, increment count by amount argument
    * in local cache. If other key exists in desired cache slot, flush cached
    * value by sending to count to distributed `ygm::container::map`.
    */
-  void cache_insert(const key_type &key) {
-    if (m_cache_empty) {
-      m_cache_empty = false;
-      m_map.comm().register_pre_barrier_callback(
-          [this]() { this->count_cache_flush_all(); });
-    }
-    size_t slot = detail::hash<key_type>{}(key) % count_cache_size;
-    if (m_count_cache[slot].second == -1) {
-      m_count_cache[slot].first  = key;
-      m_count_cache[slot].second = 1;
-    } else {
-      // flush slot, fill with key
-      YGM_ASSERT_DEBUG(m_count_cache[slot].second > 0);
-      if (m_count_cache[slot].first == key) {
-        m_count_cache[slot].second++;
-      } else {
-        count_cache_flush(slot);
-        YGM_ASSERT_DEBUG(m_count_cache[slot].second == -1);
-        m_count_cache[slot].first  = key;
-        m_count_cache[slot].second = 1;
+  void cache_insert(const key_type &key, mapped_type amount) {
+    if (amount > 0) {
+      if (m_cache_empty) {
+        m_cache_empty = false;
+        m_map.comm().register_pre_barrier_callback(
+            [this]() { this->count_cache_flush_all(); });
       }
-    }
-    if (m_count_cache[slot].second == std::numeric_limits<int32_t>::max()) {
-      count_cache_flush(slot);
+      size_t slot = detail::hash<key_type>{}(key) % count_cache_size;
+      if (m_count_cache[slot].second == -1) {
+        m_count_cache[slot].first  = key;
+        m_count_cache[slot].second = amount;
+      } else {
+        // flush slot, fill with key
+        YGM_ASSERT_DEBUG(m_count_cache[slot].second > 0);
+        if (m_count_cache[slot].first == key) {
+          m_count_cache[slot].second += amount;
+        } else {
+          count_cache_flush(slot);
+          YGM_ASSERT_DEBUG(m_count_cache[slot].second == -1);
+          m_count_cache[slot].first  = key;
+          m_count_cache[slot].second = amount;
+        }
+      }
+      if (m_count_cache[slot].second == std::numeric_limits<int32_t>::max()) {
+        count_cache_flush(slot);
+      }
     }
   }
 
@@ -428,7 +438,7 @@ class counting_set
     YGM_ASSERT_DEBUG(cached_count > 0);
     m_map.async_visit(
         key,
-        []([[maybe_unused]] const key_type &key, size_t &count,
+        []([[maybe_unused]] const key_type &key, CountValue &count,
            int32_t to_add) { count += to_add; },
         cached_count);
     m_count_cache[slot].first  = key_type();
@@ -461,7 +471,7 @@ class counting_set
   }
 
   ygm::comm                           &m_comm;
-  typename ygm::ygm_ptr<self_type>     pthis;
+  ptr_type                             pthis;
   std::vector<std::pair<Key, int32_t>> m_count_cache;
   bool                                 m_cache_empty = true;
   internal_container_type              m_map;

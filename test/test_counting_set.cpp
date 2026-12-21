@@ -81,6 +81,34 @@ int main(int argc, char **argv) {
   }
 
   //
+  // Test async_insert incrementation with amount argument
+  {
+    ygm::container::counting_set<std::string> cset(world);
+
+    cset.async_insert("dog", 1);
+    cset.async_insert("apple", 2);
+    cset.async_insert("red", 3);
+
+    YGM_ASSERT_RELEASE(cset.count("dog") == (size_t)world.size() * 1);
+    YGM_ASSERT_RELEASE(cset.count("apple") == (size_t)world.size() * 2);
+    YGM_ASSERT_RELEASE(cset.count("red") == (size_t)world.size() * 3);
+    YGM_ASSERT_RELEASE(cset.size() == 3);
+
+    auto count_map = cset.gather_keys({"dog", "cat", "apple"});
+    YGM_ASSERT_RELEASE(count_map["dog"] == (size_t)world.size() * 1);
+    YGM_ASSERT_RELEASE(count_map["apple"] == (size_t)world.size() * 2);
+    YGM_ASSERT_RELEASE(cset.count("cat") == 0);
+
+    YGM_ASSERT_RELEASE(cset.count_all() == 6 * (size_t)world.size());
+
+    // test contains
+    YGM_ASSERT_RELEASE(cset.contains("dog"));
+    YGM_ASSERT_RELEASE(cset.contains("apple"));
+    YGM_ASSERT_RELEASE(cset.contains("red"));
+    YGM_ASSERT_RELEASE(!cset.contains("blue"));
+  } 
+
+  //
   // Test counting_sets YGM pointer
   {
     ygm::container::counting_set<std::string> cset(world);
@@ -174,7 +202,7 @@ int main(int argc, char **argv) {
     YGM_ASSERT_RELEASE(cset1.size() == 3);
 
     cset1.for_all([&cset2](const auto &key, const auto &value) {
-      for (int i = 0; i < value; i++) {
+      for (size_t i = 0; i < value; i++) {
         cset2.async_insert(key);
       }
     });
@@ -228,7 +256,7 @@ int main(int argc, char **argv) {
     YGM_ASSERT_RELEASE(cset2.count("dog") == 2);
     YGM_ASSERT_RELEASE(cset2.count("apple") == 2);
     YGM_ASSERT_RELEASE(cset2.count("red") == 2);
-    YGM_ASSERT_RELEASE(cset2.size() == 6);
+    YGM_ASSERT_RELEASE(cset2.size() == 3);
   }
 
   //
@@ -268,7 +296,7 @@ int main(int argc, char **argv) {
     YGM_ASSERT_RELEASE(cset2.count("dog") == 2);
     YGM_ASSERT_RELEASE(cset2.count("apple") == 2);
     YGM_ASSERT_RELEASE(cset2.count("red") == 2);
-    YGM_ASSERT_RELEASE(cset2.size() == 6);
+    YGM_ASSERT_RELEASE(cset2.size() == 3);
   }
 
   //
@@ -307,7 +335,7 @@ int main(int argc, char **argv) {
     YGM_ASSERT_RELEASE(cset2.count("dog") == 2);
     YGM_ASSERT_RELEASE(cset2.count("apple") == 2);
     YGM_ASSERT_RELEASE(cset2.count("red") == 2);
-    YGM_ASSERT_RELEASE(cset2.size() == 6);
+    YGM_ASSERT_RELEASE(cset2.size() == 3);
   }
 
   //
@@ -347,8 +375,49 @@ int main(int argc, char **argv) {
     YGM_ASSERT_RELEASE(cset2.count("dog") == 2);
     YGM_ASSERT_RELEASE(cset2.count("apple") == 2);
     YGM_ASSERT_RELEASE(cset2.count("red") == 2);
-    YGM_ASSERT_RELEASE(cset2.size() == 6);
+    YGM_ASSERT_RELEASE(cset2.size() == 3);
   }
 
+  // Test basic tagging for custom CountValue
+  {
+    using CV = int16_t;
+    ygm::container::counting_set<std::string, CV> cset(world);
+
+    static_assert(std::is_same_v<decltype(cset)::self_type, decltype(cset)>);
+    static_assert(std::is_same_v<decltype(cset)::mapped_type, CV>);
+    static_assert(std::is_same_v<decltype(cset)::key_type, std::string>);
+    static_assert(std::is_same_v<decltype(cset)::size_type, size_t>);
+    static_assert(std::is_same_v<decltype(cset)::for_all_args,
+                                 std::tuple<decltype(cset)::key_type, CV> >);
+  }
+
+  //
+  // Test all ranks async_insert with custom CountValue
+  {
+    using CV = int16_t;
+    ygm::container::counting_set<std::string, CV> cset(world);
+
+    cset.async_insert("dog");
+    cset.async_insert("apple");
+    cset.async_insert("red");
+
+    YGM_ASSERT_RELEASE(cset.count("dog") == static_cast<CV>(world.size()));
+    YGM_ASSERT_RELEASE(cset.count("apple") == static_cast<CV>(world.size()));
+    YGM_ASSERT_RELEASE(cset.count("red") == static_cast<CV>(world.size()));
+    YGM_ASSERT_RELEASE(cset.size() == 3);
+
+    auto count_map = cset.gather_keys({"dog", "cat", "apple"});
+    YGM_ASSERT_RELEASE(count_map["dog"] == static_cast<CV>(world.size()));
+    YGM_ASSERT_RELEASE(count_map["apple"] == static_cast<CV>(world.size()));
+    YGM_ASSERT_RELEASE(cset.count("cat") == 0);
+
+    YGM_ASSERT_RELEASE(cset.count_all() == 3 * static_cast<CV>(world.size()));
+
+    // test contains
+    YGM_ASSERT_RELEASE(cset.contains("dog"));
+    YGM_ASSERT_RELEASE(cset.contains("apple"));
+    YGM_ASSERT_RELEASE(cset.contains("red"));
+    YGM_ASSERT_RELEASE(!cset.contains("blue"));
+  }
   return 0;
 }
