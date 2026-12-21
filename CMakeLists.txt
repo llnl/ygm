@@ -21,7 +21,7 @@ endif ()
 # ---------------------------------------------------------------------------- #
 project(
     ygm
-    VERSION 0.10
+    VERSION 0.11
     DESCRIPTION "HPC Communication Library"
     LANGUAGES CXX
 )
