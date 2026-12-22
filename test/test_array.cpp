@@ -787,7 +787,7 @@ int main(int argc, char **argv) {
 
   {
     std::string   saving_path = "/tmp/saved_array";
-    constexpr int size               = 1073;
+    constexpr int size        = 1073;
 
     //
     // Test saving

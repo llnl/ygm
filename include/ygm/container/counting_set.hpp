@@ -290,6 +290,17 @@ class counting_set
   }
 
   /**
+   * @brief Asynchronously insert an item for counting
+   *
+   * @param key Item to count
+   * @details Inserts item into local cache before sending count to remote
+   * location
+   */
+  void async_insert(const key_type &key, const mapped_type count) {
+    cache_insert(key, count);
+  }
+
+  /**
    * @brief Execute a functor on every locally-held item and count
    *
    * @tparam Function functor type
