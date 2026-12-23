@@ -119,12 +119,14 @@ class parquet_parser {
 
 #ifdef BUILD_ARROW
   /// Collectively discover and assign filesystem files and S3 objects.
-  /// Each rank supplies an initialized S3 filesystem that outlives the parser.
-  parquet_parser(ygm::comm &comm, arrow::fs::S3FileSystem &filesystem,
+  /// Each rank supplies a non-null shared pointer to an initialized S3
+  /// filesystem. The parser shares ownership of the filesystem.
+  parquet_parser(ygm::comm &comm,
+                 std::shared_ptr<arrow::fs::S3FileSystem> filesystem,
                  const std::vector<std::string> &paths_or_uris,
                  const bool                      recursive = false)
       : m_comm(comm),
-        m_file_list(comm, filesystem, paths_or_uris, recursive, true,
+        m_file_list(comm, std::move(filesystem), paths_or_uris, recursive, true,
                     ".parquet", is_file_good) {
     init();
   }

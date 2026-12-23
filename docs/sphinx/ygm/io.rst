@@ -43,10 +43,14 @@ When built with ``BUILD_ARROW``, the line parser also accepts a mix of filesyste
        {"file1.txt", "local:///scratch/file2.txt", "s3://my-bucket/logs/"},
        /*recursive=*/true);
 
-Construct this overload on all ranks with an initialized Arrow ``S3FileSystem`` that outlives the parser and its
-iterators. The parser's ``file_list`` discovers S3 objects on rank 0 and assigns whole objects by size, independently
-of filesystem file assignments. A URI ending in ``/`` selects objects under that prefix; ``recursive`` controls
-whether nested keys are included. Both range iteration and ``for_all`` read the assigned files and objects.
+Initialize Arrow S3 on each rank before calling ``S3FileSystem::Make()``. Construct the parser on all ranks and pass
+the resulting non-null ``std::shared_ptr<arrow::fs::S3FileSystem>``. The parser shares ownership of the filesystem,
+but its iterators must not outlive the parser. Destroy all parsers and iterators, close any open S3 streams, and
+release any remaining filesystem owners before calling
+``arrow::fs::FinalizeS3()``. The parser's ``file_list`` discovers S3 objects on rank 0 and assigns whole objects by
+size, independently of filesystem file assignments. A URI ending in ``/`` selects objects under that prefix;
+``recursive`` controls whether nested keys are included. Both range iteration and ``for_all`` read the assigned files
+and objects.
 
 YGM has parsers (often built on top of the ``ygm::io::line_parser``) for when data is provided in specific formats. These
 function in much the same way as the ``line_parser``, but do not require as much manual parsing of individual lines.
@@ -155,8 +159,10 @@ With ``BUILD_ARROW``, Parquet parsing also accepts mixed filesystem paths and S3
        world, s3_filesystem,
        {"file.parquet", "s3://my-bucket/data/"}, /*recursive=*/true);
 
-Construct the parser on all ranks. For S3 inputs, supply an initialized Arrow ``S3FileSystem`` on every rank and keep it
-alive until the parser is destroyed. Whole filesystem files and S3 objects are balanced independently by size.
+Construct the parser on all ranks. For S3 inputs, pass a non-null ``std::shared_ptr<arrow::fs::S3FileSystem>`` on every
+rank. As with the line parser, it shares ownership of the filesystem; destroy the parser and release any remaining
+filesystem owners before calling ``arrow::fs::FinalizeS3()``. Whole filesystem files and S3 objects are balanced
+independently by size.
 The parser checks Parquet metadata before including an input in the global file and row counts. Objects that fail the
 check are warned about and skipped. The parser reports a representative schema on every rank and assumes the inputs
 have compatible schemas. ``for_all`` and ``peek`` read only the calling rank's assignments.

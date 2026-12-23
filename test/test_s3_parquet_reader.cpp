@@ -212,7 +212,7 @@ int main(int argc, char** argv) {
   using s3_objects = std::vector<std::pair<std::string, std::string>>;
   bool                                   s3_initialized = false;
   std::shared_ptr<arrow::fs::S3FileSystem> filesystem;
-  s3_objects                             found_objects;
+  std::vector<ygm::io::s3_object_info>     found_objects;
   s3_objects                             assigned_objects;
 
   bool success = ygm::io::run_s3_step(world, "InitializeS3", [&]() {
@@ -252,8 +252,8 @@ int main(int argc, char** argv) {
   }
 
   if (success) {
-    success = ygm::io::run_s3_step(world, "find_s3_files", [&]() {
-      found_objects = ygm::io::find_s3_files(
+    success = ygm::io::run_s3_step(world, "find_s3_uris", [&]() {
+      found_objects = ygm::io::find_s3_uris(
           world, *filesystem, s3_uris, recursive, remove_duplicates, extension);
       world.cout("Found ", found_objects.size(), " matching S3 objects.");
       return arrow::Status::OK();
@@ -267,7 +267,8 @@ int main(int argc, char** argv) {
       if (world.rank0()) {
         std::vector<s3_objects> assignments(world.size());
         for (size_t i = 0; i < found_objects.size(); ++i) {
-          assignments[i % world.size()].push_back(found_objects[i]);
+          const auto& object = found_objects[i];
+          assignments[i % world.size()].emplace_back(object.bucket, object.key);
         }
         for (int rank = 0; rank < world.size(); ++rank) {
           world.cout("Assigning ", assignments[rank].size(),

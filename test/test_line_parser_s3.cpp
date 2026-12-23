@@ -9,6 +9,7 @@
 #include <arrow/io/interfaces.h>
 #include <arrow/result.h>
 #include <filesystem>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -22,9 +23,11 @@
 
 namespace fs = std::filesystem;
 
-void test_line_parser_s3_objects(ygm::comm&, arrow::fs::S3FileSystem&,
-                                 const std::vector<std::string>&);
-void test_line_parser_s3_prefix(ygm::comm&, arrow::fs::S3FileSystem&,
+void test_line_parser_s3_objects(
+    ygm::comm&, const std::shared_ptr<arrow::fs::S3FileSystem>&,
+    const std::vector<std::string>&);
+void test_line_parser_s3_prefix(ygm::comm&,
+                                std::shared_ptr<arrow::fs::S3FileSystem>,
                                 const std::string&, size_t);
 
 int main(int argc, char** argv) {
@@ -43,38 +46,36 @@ int main(int argc, char** argv) {
   auto filesystem = std::move(*result);
 
   {
-    /// @todo should line_parser take a shared_ptr<S3FileSystem> and not a
-    /// reference?
-    test_line_parser_s3_objects(world, *filesystem,
+    test_line_parser_s3_objects(world, filesystem,
                                 {"s3://ygm/test/data/short.txt"});
     test_line_parser_s3_objects(
-        world, *filesystem, {"s3://ygm/test/data/loremipsum/loremipsum_0.txt"});
+        world, filesystem, {"s3://ygm/test/data/loremipsum/loremipsum_0.txt"});
     test_line_parser_s3_objects(
-        world, *filesystem,
+        world, filesystem,
         {"s3://ygm/test/data/loremipsum/loremipsum_0.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_1.txt"});
     test_line_parser_s3_objects(
-        world, *filesystem,
+        world, filesystem,
         {"s3://ygm/test/data/loremipsum/loremipsum_0.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_1.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_2.txt"});
     test_line_parser_s3_objects(
-        world, *filesystem,
+        world, filesystem,
         {"s3://ygm/test/data/loremipsum/loremipsum_0.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_1.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_2.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_3.txt"});
     test_line_parser_s3_objects(
-        world, *filesystem,
+        world, filesystem,
         {"s3://ygm/test/data/loremipsum/loremipsum_0.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_1.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_2.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_3.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_4.txt"});
-    test_line_parser_s3_objects(world, *filesystem,
+    test_line_parser_s3_objects(world, filesystem,
                                 {"s3://ygm/test/data/loremipsum_large.txt"});
     test_line_parser_s3_objects(
-        world, *filesystem,
+        world, filesystem,
         {"s3://ygm/test/data/loremipsum/loremipsum_0.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_1.txt",
          "s3://ygm/test/data/loremipsum/loremipsum_2.txt",
@@ -93,7 +94,7 @@ int main(int argc, char** argv) {
   /*
   {
     size_t               checked{0};
-    ygm::io::line_parser parser(world, *filesystem,
+    ygm::io::line_parser parser(world, filesystem,
   {"s3://ygm/test/data/short.txt"}, false, true, "", [&checked](const fs::path&
   p) {
                                   ++checked;
@@ -106,7 +107,12 @@ int main(int argc, char** argv) {
   }
   */
 
-  filesystem.reset();
+  // The prefix scan moves the caller's last owner into the parser. It must
+  // keep the filesystem alive during reading and release it before shutdown.
+  std::weak_ptr<arrow::fs::S3FileSystem> filesystem_lifetime = filesystem;
+  test_line_parser_s3_prefix(world, std::move(filesystem),
+                             "s3://ygm/test/data/loremipsum/", 270);
+  YGM_ASSERT_RELEASE(filesystem_lifetime.expired());
   auto res = arrow::fs::FinalizeS3();
   if (!res.ok()) {
     return 1;
@@ -114,9 +120,9 @@ int main(int argc, char** argv) {
   return 0;
 }
 
-void test_line_parser_s3_objects(ygm::comm&                      comm,
-                                 arrow::fs::S3FileSystem&        filesystem,
-                                 const std::vector<std::string>& s3_uris) {
+void test_line_parser_s3_objects(
+    ygm::comm& comm, const std::shared_ptr<arrow::fs::S3FileSystem>& filesystem,
+    const std::vector<std::string>& s3_uris) {
   //
   // Read in each line into a distributed set
   ygm::container::counting_set<std::string> line_set_to_test_for_all(comm);
@@ -152,7 +158,7 @@ void test_line_parser_s3_objects(ygm::comm&                      comm,
             }
             // Arrow expects bucket/key, not s3://bucket/key.
             ARROW_ASSIGN_OR_RAISE(
-                auto file, filesystem.OpenInputFile(uri.substr(scheme.size())));
+                auto file, filesystem->OpenInputFile(uri.substr(scheme.size())));
             ARROW_ASSIGN_OR_RAISE(auto size, file->GetSize());
             ARROW_ASSIGN_OR_RAISE(auto contents, file->Read(size));
             ARROW_RETURN_NOT_OK(file->Close());
@@ -190,17 +196,16 @@ void test_line_parser_s3_objects(ygm::comm&                      comm,
   YGM_ASSERT_RELEASE(ygm::sum(line_count_iterators, comm) == total_expected);
 }
 
-void test_line_parser_s3_prefix(ygm::comm&               comm,
-                                arrow::fs::S3FileSystem& filesystem,
-                                const std::string&       prefix,
-                                size_t                   unique_line_count) {
+void test_line_parser_s3_prefix(
+    ygm::comm& comm, std::shared_ptr<arrow::fs::S3FileSystem> filesystem,
+    const std::string& prefix, size_t unique_line_count) {
   //
   // Read in each line into a distributed set
   ygm::container::counting_set<std::string> line_set_to_test_for_all(comm);
   ygm::container::counting_set<std::string> line_set_to_test_iterators(comm);
   size_t                                    line_count_for_all{0};
   size_t                                    line_count_iterators{0};
-  ygm::io::line_parser                      bfr(comm, filesystem, {prefix});
+  ygm::io::line_parser bfr(comm, std::move(filesystem), {prefix});
   comm.cout("Prefix = ", prefix);
   bfr.for_all([&line_set_to_test_for_all,
                &line_count_for_all](const std::string& line) {

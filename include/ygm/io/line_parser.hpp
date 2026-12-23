@@ -52,6 +52,8 @@ class line_parser : public ygm::container::detail::base_iteration_value<
    * @param extension Optional file extension filter
    * @param good_file_checker Predicate to accept a file; defaults to checking
    * whether it can be opened for reading
+   *
+   * @todo Replace extension with a regular expression that needs to be satisfied.
    */
   line_parser(ygm::comm& comm, const std::vector<std::string>& stringpaths,
               bool recursive = false, bool remove_duplicates = true,
@@ -66,30 +68,30 @@ class line_parser : public ygm::container::detail::base_iteration_value<
   /**
    * @brief Discover and independently assign whole files and whole S3 objects.
    *
-   * Collective on comm. Each rank supplies an initialized filesystem that must
-   * outlive the parser and its iterators. Rank 0 discovers S3 objects; all
+   * Collective on comm. Each rank supplies a non-null shared pointer to an
+   * initialized S3 filesystem. The parser shares ownership of the filesystem;
+   * its iterators must not outlive the parser. Rank 0 discovers S3 objects; all
    * ranks must be able to read their assignments. The custom checker applies
    * only to filesystem paths.
+   *
+   * @todo Replace extension with a regular expression that needs to be satisfied.
    */
-  line_parser(ygm::comm& comm, arrow::fs::S3FileSystem& filesystem,
+  line_parser(ygm::comm& comm,
+              std::shared_ptr<arrow::fs::S3FileSystem> filesystem,
               const std::vector<std::string>& paths_or_uris,
               bool recursive = false, bool remove_duplicates = true,
               const std::string&                             extension = "",
               const std::function<bool(const stdfs::path&)>& good_file_checker =
                   default_good_file_checker)
       : m_comm(comm),
-        m_file_list(comm, filesystem, paths_or_uris, recursive,
+        m_file_list(comm, std::move(filesystem), paths_or_uris, recursive,
                     remove_duplicates, extension, good_file_checker) {}
 #endif
 
  private:
   static bool default_good_file_checker(const stdfs::path& p) {
     std::ifstream ifs(p);
-    bool          good = ifs.good();
-    if (!good) {
-      std::cout << "WARNING: unable to open: " << p << std::endl;
-    }
-    return good;
+    return ifs.good();
   }
 
 #ifdef BUILD_ARROW
@@ -323,6 +325,8 @@ class line_parser : public ygm::container::detail::base_iteration_value<
   /**
    * @brief Returns a lazy, single-pass iterator to the first line assigned
    * to this rank.
+   * @details The iterator borrows the parser's assignments and must not
+   * outlive the parser.
    */
   iterator begin() const {
     /// @note partition_files(); and partition_s3_objects() happened earlier.

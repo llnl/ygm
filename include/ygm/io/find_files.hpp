@@ -11,7 +11,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <queue>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -62,7 +64,10 @@ inline std::vector<std::pair<stdfs::path, accessibility_tag>> find_files(
       return false;
     }
     if (good_file_checker) {
-      return good_file_checker(p);
+      if (!good_file_checker(p)) {
+        comm.out("WARNING: fails good_file_checker: ", p);
+        return false;
+      }
     }
     return true;
   };
@@ -313,14 +318,20 @@ class file_list {
 
 #ifdef BUILD_ARROW
   //==========================================================================
+  /// Each rank supplies a non-null filesystem and shares ownership with this list.
   /// @todo missing user-defined good_s3_object_checker
-  file_list(ygm::comm& world, arrow::fs::S3FileSystem& filesystem,
+  file_list(ygm::comm& world,
+            std::shared_ptr<arrow::fs::S3FileSystem> filesystem,
             const std::vector<std::string>& paths_or_uris,
             bool recursive = false, bool remove_duplicates = false,
             const std::string&                             extension = "",
             const std::function<bool(const stdfs::path&)>& good_file_checker =
                 nullptr)
-      : m_comm(world), m_s3_filesystem(&filesystem) {
+      : m_comm(world), m_s3_filesystem(std::move(filesystem)) {
+    if (!ygm::logical_and(static_cast<bool>(m_s3_filesystem), world)) {
+      throw std::invalid_argument(
+          "S3 filesystem must be non-null on every rank");
+    }
     std::vector<std::string> file_paths;
     std::vector<std::string> s3_uris;
     for (const auto& path_or_uri : paths_or_uris) {
@@ -334,7 +345,7 @@ class file_list {
     m_paths = find_files(world, file_paths, recursive, remove_duplicates,
                          extension, good_file_checker);
     if (world.rank0()) {
-      m_s3_objects = find_s3_uris(world, filesystem, s3_uris, recursive,
+      m_s3_objects = find_s3_uris(world, *m_s3_filesystem, s3_uris, recursive,
                                  remove_duplicates, extension);
     }
     // Balance the two sources independently, with fresh rank loads for each.
@@ -345,7 +356,7 @@ class file_list {
   }
 
   /// Borrowed filesystem, or nullptr for a filesystem-only list.
-  arrow::fs::S3FileSystem* s3_filesystem() const { return m_s3_filesystem; }
+  arrow::fs::S3FileSystem* s3_filesystem() const { return m_s3_filesystem.get(); }
 
   /// S3 metadata in discovery order, populated only on rank 0.
   const std::vector<s3_object_info>& s3_objects() const { return m_s3_objects; }
@@ -465,9 +476,9 @@ class file_list {
   std::vector<stdfs::path>                               m_local_files;
 
 #ifdef BUILD_ARROW
-  arrow::fs::S3FileSystem*    m_s3_filesystem{nullptr};
-  std::vector<s3_object_info> m_s3_objects;
-  std::vector<s3_object_info> m_local_s3_objects;
+  std::shared_ptr<arrow::fs::S3FileSystem> m_s3_filesystem;
+  std::vector<s3_object_info>             m_s3_objects;
+  std::vector<s3_object_info>             m_local_s3_objects;
 #endif  // BUILD_ARROW
 };
 
