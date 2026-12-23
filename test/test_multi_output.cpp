@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
     // Read lines back
     {
       ygm::io::line_parser linep(world, std::vector<std::string>{prefix_path},
-                                 false, true);
+                                 true);
 
       linep.for_all([&xor_read](const std::string &line) {
         xor_read ^= std::hash<std::string>()(line);
@@ -122,7 +122,7 @@ int main(int argc, char **argv) {
     // Read lines back
     {
       ygm::io::line_parser linep(world, std::vector<std::string>{prefix_path},
-                                 false, true);
+                                 true);
 
       linep.for_all([&xor_read](const std::string &line) {
         xor_read ^= std::hash<std::string>()(line);

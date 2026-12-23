@@ -5,7 +5,10 @@
 
 #undef NDEBUG
 
-#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <ygm/comm.hpp>
 #include <ygm/io/parquet_parser.hpp>
 
@@ -14,6 +17,30 @@ int main(int argc, char** argv) {
 
   // assuming the build directory is inside the YGM root directory
   const std::string dir_name = "data/parquet_files/";
+
+  // Overlapping discovery inputs are deduplicated, and every rank receives the
+  // schema even when it has no work.
+  {
+    const std::string path = dir_name + "file_1.parquet";
+    ygm::io::parquet_parser parser(world, {path, path});
+    YGM_ASSERT_RELEASE(parser.num_files() == 1);
+    YGM_ASSERT_RELEASE(parser.num_rows() == 5);
+    YGM_ASSERT_RELEASE(parser.get_schema().size() == 6);
+    YGM_ASSERT_RELEASE(!parser.schema_to_string().empty());
+    YGM_ASSERT_RELEASE(ygm::sum<int>(parser.peek().has_value(), world) == 1);
+    size_t count_rows = 0;
+    parser.for_all([&](const auto&) { ++count_rows; }, 0);
+    YGM_ASSERT_RELEASE(count_rows == 0);
+  }
+
+  {
+    ygm::io::parquet_parser parser(world, {});
+    YGM_ASSERT_RELEASE(parser.num_files() == 0);
+    YGM_ASSERT_RELEASE(parser.num_rows() == 0);
+    YGM_ASSERT_RELEASE(parser.get_schema().empty());
+    YGM_ASSERT_RELEASE(parser.schema_to_string().empty());
+    YGM_ASSERT_RELEASE(!parser.peek());
+  }
 
   //
   // Test number of columns and rows in files
@@ -104,10 +131,10 @@ int main(int argc, char** argv) {
       // Make sure every processes read diffrent row or nothing
       {
         static std::vector<std::string> buf;
-        const auto&                     row = *row_opt;
         std::string                     key;
         if (row_opt.has_value()) {
-          key = std::get<std::string>(row[0]);
+          const auto& row = *row_opt;
+          key             = std::get<std::string>(row[0]);
           world.async(0, [](const auto& val) { buf.push_back(val); }, key);
         }
         world.barrier();
